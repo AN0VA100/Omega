@@ -6,6 +6,8 @@ from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.permissions import IsAuthenticated
 
 from core.models import LogAuditoria, Rol
 from logistica.models import Cardex
@@ -46,6 +48,7 @@ from .serializers import (
     PresupuestoSerializer,
     SugerirPrecioSerializer,
     ValidarGastoObraSerializer,
+    ObraActivaLookupSerializer,
 )
 from .services import (
     anular_pago_obra,
@@ -60,6 +63,30 @@ from .services import (
     registrar_pago_obra,
     validar_gasto_obra,
 )
+
+class MisObrasActivasLookupView(generics.ListAPIView):
+    serializer_class = ObraActivaLookupSerializer
+    permission_classes = [IsAuthenticated]
+    pagination_class = None
+
+    def get_queryset(self):
+        usuario = self.request.user
+        qs = Obra.objects.filter(estado=Obra.ESTADO_PROCESO).select_related('id_cliente')
+        if not usuario.is_superuser and usuario.rol and usuario.rol.nombre_rol == Rol.TECNICO:
+            qs = qs.filter(id_tecnico=usuario)
+        return qs.order_by('-id')
+
+
+class ClienteMandanteLookupView(generics.ListAPIView):
+    serializer_class = ClienteMandanteSerializer
+    permission_classes = [IsAuthenticated]
+    pagination_class = None
+
+    def get_queryset(self):
+        usuario = self.request.user
+        if not usuario.is_superuser and usuario.rol and usuario.rol.nombre_rol == Rol.TECNICO:
+            raise PermissionDenied("No tiene permisos para consultar clientes mandantes.")
+        return ClienteMandante.objects.order_by('razon_social')
 
 
 class ClienteMandanteListCreateAPIView(generics.ListCreateAPIView):

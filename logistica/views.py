@@ -2,11 +2,24 @@ from django.db import transaction, IntegrityError
 from rest_framework import generics, status
 from rest_framework.exceptions import ValidationError, PermissionDenied
 from rest_framework.response import Response
+from rest_framework.permissions import IsAuthenticated
 
 from .models import Articulo, Cardex
-from .serializers import ArticuloSerializer, CardexSerializer
+from .serializers import ArticuloSerializer, CardexSerializer, ArticuloLookupSerializer
 from core.permissions import CanReadArticulosOrWriteBodega, CanAccessCardex
 from core.models import LogAuditoria, Rol
+
+
+class ArticuloLookupView(generics.ListAPIView):
+    serializer_class = ArticuloLookupSerializer
+    permission_classes = [IsAuthenticated]
+    pagination_class = None
+
+    def get_queryset(self):
+        usuario = self.request.user
+        if not usuario.is_superuser and usuario.rol and usuario.rol.nombre_rol == Rol.TECNICO:
+            raise PermissionDenied("No tiene permisos para consultar el catálogo de artículos.")
+        return Articulo.objects.order_by('nombre')
 
 class ArticuloListCreateAPIView(generics.ListCreateAPIView):
     queryset = Articulo.objects.all().order_by('id')

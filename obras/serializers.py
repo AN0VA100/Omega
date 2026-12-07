@@ -33,6 +33,17 @@ def _obtener_nombre_usuario(usuario) -> str | None:
     return getattr(usuario, 'nombre', None) or usuario.get_full_name() or getattr(usuario, 'email', str(usuario))
 
 
+class ObraActivaLookupSerializer(serializers.ModelSerializer):
+    label = serializers.SerializerMethodField(read_only=True)
+    cliente = serializers.CharField(source='id_cliente.razon_social', read_only=True)
+
+    class Meta:
+        model = Obra
+        fields = ['id', 'label', 'cliente', 'tipo_servicio']
+
+    def get_label(self, obj: Obra) -> str:
+        return f"Obra #{obj.id} - {obj.id_cliente.razon_social} ({obj.tipo_servicio})"
+
 class ContactoClienteSerializer(serializers.ModelSerializer):
     rut = serializers.CharField(max_length=12, validators=[validar_rut_chileno])
 

@@ -22,6 +22,8 @@ from .views import (
     HorasTrabajadasListCreateAPIView,
     ContactoClienteListCreateAPIView,
     ContactoClienteDetailAPIView,
+    MisObrasActivasLookupView,
+    ClienteMandanteLookupView,
 )
 from core.views_lookups import ClientesLookupAPIView
 
@@ -50,4 +52,7 @@ urlpatterns = [
     path('contactos-cliente/', ContactoClienteListCreateAPIView.as_view(), name='contacto_cliente_list_create'),
     path('contactos-cliente/<int:pk>/', ContactoClienteDetailAPIView.as_view(), name='contacto_cliente_detail'),
     path('lookups/clientes/', ClientesLookupAPIView.as_view(), name='lookup_clientes'),
+
+    path('lookups/mis-obras/', MisObrasActivasLookupView.as_view(), name='lookup_mis_obras'),
+    path('lookups/clientes/', ClienteMandanteLookupView.as_view(), name='lookup_clientes'),
 ]

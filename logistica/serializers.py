@@ -6,6 +6,18 @@ from rest_framework import serializers
 from .models import Articulo, Cardex
 
 
+class ArticuloLookupSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Articulo
+        fields = [
+            'id',
+            'codigo_interno',
+            'nombre',
+            'unidad_medida',
+            'stock_disponible',
+            'ultimo_costo',
+        ]
+
 class ArticuloSerializer(serializers.ModelSerializer):
     """Serializador explícito para el catálogo de artículos."""
 
