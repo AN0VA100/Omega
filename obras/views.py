@@ -1,13 +1,20 @@
 """
 Vistas de Obras, Presupuestos y Terreno. Incluye la Máquina de Estados de FYAG.
 """
+
+import os
+import uuid
+from django.core.files.storage import default_storage
+from rest_framework.parsers import FormParser, MultiPartParser
+
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
-from rest_framework.exceptions import ValidationError
-from rest_framework.response import Response
 from rest_framework.exceptions import PermissionDenied, ValidationError
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.throttling import SimpleRateThrottle
 
 from core.models import LogAuditoria, Rol
 from logistica.models import Cardex
@@ -22,6 +29,7 @@ from .models import (
     Obra,
     PagoObra,
     Presupuesto,
+    SolicitudServicio,
 )
 from .permissions import (
     CanAccessCotizacionesObra,
@@ -29,6 +37,7 @@ from .permissions import (
     CanManageGastosObra,
     CanManageObras,
     CanManagePagosObra,
+    CanManageSolicitudes,
     CanManageTerreno,
     CanValidateGastoObra,
     CanViewAlertasFinancieras,
@@ -43,19 +52,24 @@ from .serializers import (
     GastoObraSerializer,
     HojaServicioSerializer,
     HorasTrabajadasSerializer,
+    ObraActivaLookupSerializer,
     ObraSerializer,
     PagoObraSerializer,
     PresupuestoSerializer,
+    SolicitudServicioPublicCreateSerializer,
+    SolicitudServicioSerializer,
     SugerirPrecioSerializer,
     ValidarGastoObraSerializer,
-    ObraActivaLookupSerializer,
+    EvidenciaHojaServicioUploadSerializer,
 )
 from .services import (
+    actualizar_seguimiento_solicitud,
     anular_pago_obra,
     aprobar_presupuesto_y_generar_obra,
     calcular_rentabilidad_y_finanzas_obra,
     calcular_subtotal_detalle,
     calcular_sugerencia_precio_presupuesto,
+    crear_solicitud_servicio_publica,
     obtener_alertas_financieras_globales,
     obtener_resumen_cuenta_obra,
     recalcular_totales_presupuesto,
@@ -63,6 +77,21 @@ from .services import (
     registrar_pago_obra,
     validar_gasto_obra,
 )
+
+
+class SolicitudPublicaIPThrottle(SimpleRateThrottle):
+    """Límite de 6 solicitudes públicas por hora por dirección IP."""
+    scope = 'solicitud_publica_ip'
+
+    def get_rate(self):
+        return '6/hour'
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {
+            'scope': self.scope,
+            'ident': self.get_ident(request),
+        }
+
 
 class MisObrasActivasLookupView(generics.ListAPIView):
     serializer_class = ObraActivaLookupSerializer
@@ -452,3 +481,104 @@ class ContactoClienteDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
     queryset = ContactoCliente.objects.all()
     serializer_class = ContactoClienteSerializer
     permission_classes = [CanAccessCotizacionesObra]
+
+
+class SolicitudServicioPublicCreateView(generics.CreateAPIView):
+    """
+    Endpoint público (sin JWT) para recepción de solicitudes de servicio desde PortalPublico.
+    Incluye validación antispam (honeypot) y límite de 6 solicitudes/hora por IP.
+    """
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    throttle_classes = [SolicitudPublicaIPThrottle]
+    serializer_class = SolicitudServicioPublicCreateSerializer
+    http_method_names = ['post', 'options']
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        solicitud = crear_solicitud_servicio_publica(serializer.validated_data)
+        return Response(
+            {
+                'id': solicitud.id,
+                'mensaje': 'Solicitud registrada.',
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class SolicitudServicioListView(generics.ListAPIView):
+    """
+    Bandeja interna de solicitudes para Administrador General, Administración y Supervisor.
+    """
+    permission_classes = [CanManageSolicitudes]
+    serializer_class = SolicitudServicioSerializer
+    http_method_names = ['get', 'head', 'options']
+
+    def get_queryset(self):
+        qs = SolicitudServicio.objects.select_related('id_cliente', 'id_presupuesto', 'id_obra').all()
+        estado = self.request.query_params.get('estado')
+        if estado and estado != 'Todas':
+            qs = qs.filter(estado=estado)
+        q = (self.request.query_params.get('search') or '').strip()
+        if q:
+            qs = qs.filter(
+                Q(nombre__icontains=q)
+                | Q(empresa__icontains=q)
+                | Q(email__icontains=q)
+                | Q(comuna__icontains=q)
+                | Q(tipo_servicio__icontains=q)
+            )
+        return qs
+
+
+class SolicitudServicioDetailUpdateView(generics.RetrieveUpdateAPIView):
+    """
+    Consulta y actualización de seguimiento interno (solo estado y nota_interna).
+    """
+    queryset = SolicitudServicio.objects.select_related('id_cliente', 'id_presupuesto', 'id_obra').all()
+    permission_classes = [CanManageSolicitudes]
+    serializer_class = SolicitudServicioSerializer
+    http_method_names = ['get', 'patch', 'head', 'options']
+
+    def update(self, request, *args, **kwargs):
+        if not kwargs.get('partial', False):
+            return Response(
+                {'detail': 'Utilice PATCH para actualizar el seguimiento de la solicitud.'},
+                status=status.HTTP_405_METHOD_NOT_ALLOWED,
+            )
+        instancia = self.get_object()
+        serializer = self.get_serializer(instancia, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        actualizada = actualizar_seguimiento_solicitud(
+            solicitud_id=instancia.id,
+            validated_data=serializer.validated_data,
+            usuario=request.user,
+        )
+        return Response(self.get_serializer(actualizada).data, status=status.HTTP_200_OK)
+
+# Agregar junto a HojaServicioListCreateAPIView en obras/views.py:
+class HojaServicioEvidenciaUploadView(generics.CreateAPIView):
+    """
+    Recibe una fotografía desde el portal móvil técnico (multipart/form-data)
+    y devuelve su URL absoluta para persistirla en HojaServicio.ruta_fotografia.
+    """
+    queryset = HojaServicio.objects.none()
+    serializer_class = EvidenciaHojaServicioUploadSerializer
+    permission_classes = [CanManageTerreno]
+    parser_classes = [MultiPartParser, FormParser]
+    http_method_names = ['post', 'options']
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        archivo = serializer.validated_data['foto']
+        _, ext = os.path.splitext(archivo.name.lower())
+        nombre_destino = f"hojas_servicio/{uuid.uuid4().hex}{ext}"
+
+        ruta_guardada = default_storage.save(nombre_destino, archivo)
+        url_relativa = default_storage.url(ruta_guardada)
+        url_absoluta = request.build_absolute_uri(url_relativa)
+
+        return Response({'url': url_absoluta}, status=status.HTTP_201_CREATED)

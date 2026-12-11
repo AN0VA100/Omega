@@ -2,6 +2,7 @@
 Serializadores explícitos para el módulo Obras.
 """
 import re
+import os
 from rest_framework import serializers
 from .models import (
     ClienteMandante,
@@ -13,6 +14,7 @@ from .models import (
     PagoObra,
     HojaServicio,
     HorasTrabajadas,
+    SolicitudServicio,
 )
 from .services import (
     calcular_subtotal_detalle,
@@ -33,6 +35,22 @@ def _obtener_nombre_usuario(usuario) -> str | None:
     return getattr(usuario, 'nombre', None) or usuario.get_full_name() or getattr(usuario, 'email', str(usuario))
 
 
+class EvidenciaHojaServicioUploadSerializer(serializers.Serializer):
+    MAX_BYTES = 8 * 1024 * 1024  # 8 MB
+    EXTENSIONES_PERMITIDAS = {'.jpg', '.jpeg', '.png', '.webp'}
+
+    foto = serializers.ImageField(required=True, allow_empty_file=False)
+
+    def validate_foto(self, archivo):
+        if archivo.size > self.MAX_BYTES:
+            raise serializers.ValidationError("La fotografía debe pesar como máximo 8 MB.")
+
+        _, ext = os.path.splitext(archivo.name.lower())
+        if ext not in self.EXTENSIONES_PERMITIDAS:
+            raise serializers.ValidationError("Formato no permitido. Use JPG, PNG o WebP.")
+
+        return archivo
+
 class ObraActivaLookupSerializer(serializers.ModelSerializer):
     label = serializers.SerializerMethodField(read_only=True)
     cliente = serializers.CharField(source='id_cliente.razon_social', read_only=True)
@@ -43,6 +61,7 @@ class ObraActivaLookupSerializer(serializers.ModelSerializer):
 
     def get_label(self, obj: Obra) -> str:
         return f"Obra #{obj.id} - {obj.id_cliente.razon_social} ({obj.tipo_servicio})"
+
 
 class ContactoClienteSerializer(serializers.ModelSerializer):
     rut = serializers.CharField(max_length=12, validators=[validar_rut_chileno])
@@ -229,3 +248,144 @@ class ObraSerializer(serializers.ModelSerializer):
         model = Obra
         fields = ['id', 'id_presupuesto', 'id_cliente', 'id_tecnico', 'tipo_servicio', 'estado', 'fecha_creacion']
         read_only_fields = ['id', 'fecha_creacion']
+
+
+class SolicitudServicioPublicCreateSerializer(serializers.ModelSerializer):
+    nombre = serializers.CharField(max_length=120)
+    empresa = serializers.CharField(max_length=150, required=False, allow_blank=True, default='')
+    email = serializers.EmailField()
+    telefono = serializers.CharField(max_length=25)
+    comuna = serializers.CharField(max_length=100)
+    tipo_servicio = serializers.ChoiceField(choices=SolicitudServicio.TIPO_SERVICIO_CHOICES)
+    descripcion = serializers.CharField()
+    acepta_contacto = serializers.BooleanField()
+    sitio_web = serializers.CharField(required=False, allow_blank=True, default='', write_only=True)
+
+    class Meta:
+        model = SolicitudServicio
+        fields = [
+            'nombre',
+            'empresa',
+            'email',
+            'telefono',
+            'comuna',
+            'tipo_servicio',
+            'descripcion',
+            'acepta_contacto',
+            'sitio_web',
+        ]
+
+    def validate_sitio_web(self, value: str) -> str:
+        if value and value.strip():
+            raise serializers.ValidationError("Solicitud rechazada por validación antispam.")
+        return ''
+
+    def validate_nombre(self, value: str) -> str:
+        limpio = value.strip()
+        if not limpio:
+            raise serializers.ValidationError("El nombre es obligatorio.")
+        return limpio
+
+    def validate_empresa(self, value: str) -> str:
+        return (value or '').strip()
+
+    def validate_email(self, value: str) -> str:
+        return value.strip().lower()
+
+    def validate_telefono(self, value: str) -> str:
+        limpio = value.strip()
+        if len(limpio) < 8 or len(limpio) > 25:
+            raise serializers.ValidationError("El teléfono debe tener entre 8 y 25 caracteres.")
+        if not re.match(r'^[+\d\s().-]+$', limpio):
+            raise serializers.ValidationError("El teléfono contiene caracteres no válidos.")
+        return limpio
+
+    def validate_comuna(self, value: str) -> str:
+        limpio = value.strip()
+        if not limpio:
+            raise serializers.ValidationError("La comuna es obligatoria.")
+        return limpio
+
+    def validate_descripcion(self, value: str) -> str:
+        limpio = value.strip()
+        if len(limpio) < 15 or len(limpio) > 2000:
+            raise serializers.ValidationError("La descripción debe tener entre 15 y 2000 caracteres.")
+        return limpio
+
+    def validate_acepta_contacto(self, value: bool) -> bool:
+        if value is not True:
+            raise serializers.ValidationError("Debe autorizar el contacto para registrar la solicitud.")
+        return True
+
+
+class SolicitudServicioSerializer(serializers.ModelSerializer):
+    cliente_nombre = serializers.SerializerMethodField(read_only=True)
+    presupuesto_monto = serializers.SerializerMethodField(read_only=True)
+    presupuesto_estado = serializers.SerializerMethodField(read_only=True)
+    obra_estado = serializers.SerializerMethodField(read_only=True)
+    nota_interna = serializers.CharField(max_length=3000, required=False, allow_blank=True)
+
+    class Meta:
+        model = SolicitudServicio
+        fields = [
+            'id',
+            'nombre',
+            'empresa',
+            'email',
+            'telefono',
+            'comuna',
+            'tipo_servicio',
+            'descripcion',
+            'acepta_contacto',
+            'estado',
+            'nota_interna',
+            'fecha_creacion',
+            'id_cliente',
+            'cliente_nombre',
+            'id_presupuesto',
+            'presupuesto_monto',
+            'presupuesto_estado',
+            'id_obra',
+            'obra_estado',
+        ]
+        read_only_fields = [
+            'id',
+            'nombre',
+            'empresa',
+            'email',
+            'telefono',
+            'comuna',
+            'tipo_servicio',
+            'descripcion',
+            'acepta_contacto',
+            'fecha_creacion',
+            'id_cliente',
+            'cliente_nombre',
+            'id_presupuesto',
+            'presupuesto_monto',
+            'presupuesto_estado',
+            'id_obra',
+            'obra_estado',
+        ]
+
+    def get_cliente_nombre(self, obj: SolicitudServicio) -> str | None:
+        return obj.id_cliente.razon_social if obj.id_cliente else None
+
+    def get_presupuesto_monto(self, obj: SolicitudServicio) -> int | None:
+        return obj.id_presupuesto.monto_total if obj.id_presupuesto else None
+
+    def get_presupuesto_estado(self, obj: SolicitudServicio) -> str | None:
+        return obj.id_presupuesto.estado if obj.id_presupuesto else None
+
+    def get_obra_estado(self, obj: SolicitudServicio) -> str | None:
+        return obj.id_obra.estado if obj.id_obra else None
+
+    def validate(self, attrs):
+        campos_permitidos = {'estado', 'nota_interna'}
+        campos_no_permitidos = set(self.initial_data.keys()) - campos_permitidos
+        if campos_no_permitidos:
+            raise serializers.ValidationError({
+                campo: "Este campo de la solicitud original no puede modificarse."
+                for campo in sorted(campos_no_permitidos)
+            })
+        return attrs

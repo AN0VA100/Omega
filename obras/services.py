@@ -14,7 +14,15 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 from compras.models import DocumentoCompra, PagoCompra
 from core.models import LogAuditoria, Rol
 from logistica.models import Articulo, Cardex
-from .models import CuentaObra, DetallePresupuesto, GastoObra, Obra, PagoObra, Presupuesto
+from .models import (
+    CuentaObra,
+    DetallePresupuesto,
+    GastoObra,
+    Obra,
+    PagoObra,
+    Presupuesto,
+    SolicitudServicio,
+)
 
 Usuario = get_user_model()
 IVA_CHILE = Decimal('0.19')
@@ -608,3 +616,70 @@ def obtener_alertas_financieras_globales() -> dict:
         'cuentas_por_cobrar_alerta': cuentas_por_cobrar_alerta,
         'cuentas_por_pagar_alerta': cuentas_por_pagar_alerta,
     }
+
+
+@transaction.atomic
+def crear_solicitud_servicio_publica(validated_data: dict) -> SolicitudServicio:
+    """
+    Registra una solicitud pública entrante sin crear entidades comerciales.
+    Incluye deduplicación ante reintentos idénticos dentro de una ventana de 2 minutos.
+    """
+    datos = dict(validated_data)
+    datos.pop('sitio_web', None)
+
+    ventana_reintento = timezone.now() - timedelta(minutes=2)
+    duplicada = (
+        SolicitudServicio.objects.filter(
+            email=datos['email'],
+            tipo_servicio=datos['tipo_servicio'],
+            descripcion=datos['descripcion'],
+            fecha_creacion__gte=ventana_reintento,
+        )
+        .order_by('-id')
+        .first()
+    )
+    if duplicada:
+        return duplicada
+
+    return SolicitudServicio.objects.create(
+        estado=SolicitudServicio.ESTADO_NUEVA,
+        **datos,
+    )
+
+
+@transaction.atomic
+def actualizar_seguimiento_solicitud(solicitud_id: int, validated_data: dict, usuario) -> SolicitudServicio:
+    """
+    Actualiza estado y nota_interna de una SolicitudServicio con bloqueo pesimista
+    y registra la modificación en LogAuditoria.
+    """
+    solicitud = get_object_or_404(SolicitudServicio.objects.select_for_update(), pk=solicitud_id)
+
+    estado_anterior = solicitud.estado
+    nota_anterior = solicitud.nota_interna
+
+    nuevo_estado = validated_data.get('estado', estado_anterior)
+    nueva_nota = validated_data.get('nota_interna', nota_anterior)
+
+    if nuevo_estado != estado_anterior or nueva_nota != nota_anterior:
+        solicitud.estado = nuevo_estado
+        solicitud.nota_interna = nueva_nota
+        solicitud.save(update_fields=['estado', 'nota_interna'])
+
+        LogAuditoria.objects.create(
+            usuario=usuario,
+            tabla_afectada='obras_solicitud_servicio',
+            tipo_operacion=LogAuditoria.OP_UPDATE,
+            valor_anterior={
+                'id_solicitud': solicitud.id,
+                'estado': estado_anterior,
+                'nota_interna': nota_anterior,
+            },
+            valor_nuevo={
+                'id_solicitud': solicitud.id,
+                'estado': solicitud.estado,
+                'nota_interna': solicitud.nota_interna,
+            },
+        )
+
+    return solicitud

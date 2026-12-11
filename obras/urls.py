@@ -24,6 +24,10 @@ from .views import (
     ContactoClienteDetailAPIView,
     MisObrasActivasLookupView,
     ClienteMandanteLookupView,
+    SolicitudServicioPublicCreateView,
+    SolicitudServicioListView,
+    SolicitudServicioDetailUpdateView,
+    HojaServicioEvidenciaUploadView,
 )
 from core.views_lookups import ClientesLookupAPIView
 
@@ -49,10 +53,16 @@ urlpatterns = [
 
     path('hojas-servicio/', HojaServicioListCreateAPIView.as_view(), name='hojas_servicio_list_create'),
     path('horas-trabajadas/', HorasTrabajadasListCreateAPIView.as_view(), name='horas_trabajadas_list_create'),
+    path('hojas-servicio/', HojaServicioListCreateAPIView.as_view(), name='hojas_servicio_list_create'),
+    path('hojas-servicio/evidencia/', HojaServicioEvidenciaUploadView.as_view(), name='hojas_servicio_evidencia_upload'),
     path('contactos-cliente/', ContactoClienteListCreateAPIView.as_view(), name='contacto_cliente_list_create'),
     path('contactos-cliente/<int:pk>/', ContactoClienteDetailAPIView.as_view(), name='contacto_cliente_detail'),
-    path('lookups/clientes/', ClientesLookupAPIView.as_view(), name='lookup_clientes'),
 
+    path('solicitudes/publicas/', SolicitudServicioPublicCreateView.as_view(), name='solicitudes_publicas_create'),
+    path('solicitudes/', SolicitudServicioListView.as_view(), name='solicitudes_list'),
+    path('solicitudes/<int:pk>/', SolicitudServicioDetailUpdateView.as_view(), name='solicitudes_detail_update'),
+
+    path('lookups/clientes/', ClientesLookupAPIView.as_view(), name='lookup_clientes'),
     path('lookups/mis-obras/', MisObrasActivasLookupView.as_view(), name='lookup_mis_obras'),
     path('lookups/clientes/', ClienteMandanteLookupView.as_view(), name='lookup_clientes'),
 ]

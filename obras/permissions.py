@@ -119,3 +119,15 @@ class CanManageTerreno(BasePermission):
         if request.method in SAFE_METHODS:
             return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.SUPERVISOR, Rol.TECNICO, ROL_CONSULTA])
         return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.SUPERVISOR, Rol.TECNICO])
+
+
+class CanManageSolicitudes(BasePermission):
+    """
+    Acceso interno a la bandeja de Solicitudes de Servicio (GET y PATCH).
+    Exclusivo Administrador General, Administración y Supervisor de Obras.
+    Bloquea acceso anónimo, Técnicos, Bodega y Consulta para proteger datos de contacto.
+    """
+    message = "No tiene permisos para consultar o gestionar solicitudes de servicio."
+
+    def has_permission(self, request: Request, view: View) -> bool:
+        return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.SUPERVISOR])

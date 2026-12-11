@@ -265,3 +265,78 @@ class HorasTrabajadas(models.Model):
 
     class Meta:
         db_table = 'obras_horas_trabajadas'
+
+
+class SolicitudServicio(models.Model):
+    ESTADO_NUEVA = 'Nueva'
+    ESTADO_EN_REVISION = 'En revisión'
+    ESTADO_CONTACTADA = 'Contactada'
+    ESTADO_CERRADA = 'Cerrada'
+    ESTADO_DESCARTADA = 'Descartada'
+
+    ESTADO_CHOICES = [
+        (ESTADO_NUEVA, 'Nueva'),
+        (ESTADO_EN_REVISION, 'En revisión'),
+        (ESTADO_CONTACTADA, 'Contactada'),
+        (ESTADO_CERRADA, 'Cerrada'),
+        (ESTADO_DESCARTADA, 'Descartada'),
+    ]
+
+    SERVICIO_VISITA = 'Visita técnica'
+    SERVICIO_MANTENCION = 'Mantención preventiva'
+    SERVICIO_REPARACION = 'Reparación de equipo'
+    SERVICIO_PROYECTO = 'Proyecto de refrigeración'
+    SERVICIO_CLIMATIZACION = 'Climatización'
+    SERVICIO_OTRO = 'Otro'
+
+    TIPO_SERVICIO_CHOICES = [
+        (SERVICIO_VISITA, 'Visita técnica'),
+        (SERVICIO_MANTENCION, 'Mantención preventiva'),
+        (SERVICIO_REPARACION, 'Reparación de equipo'),
+        (SERVICIO_PROYECTO, 'Proyecto de refrigeración'),
+        (SERVICIO_CLIMATIZACION, 'Climatización'),
+        (SERVICIO_OTRO, 'Otro'),
+    ]
+
+    id = models.AutoField(primary_key=True)
+    nombre = models.CharField(max_length=120)
+    empresa = models.CharField(max_length=150, blank=True, default='')
+    email = models.EmailField()
+    telefono = models.CharField(max_length=25)
+    comuna = models.CharField(max_length=100)
+    tipo_servicio = models.CharField(max_length=50, choices=TIPO_SERVICIO_CHOICES)
+    descripcion = models.TextField()
+    acepta_contacto = models.BooleanField(default=False)
+
+    estado = models.CharField(max_length=20, choices=ESTADO_CHOICES, default=ESTADO_NUEVA, db_index=True)
+    nota_interna = models.TextField(blank=True, default='')
+    fecha_creacion = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    id_cliente = models.ForeignKey(
+        ClienteMandante,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='solicitudes',
+    )
+    id_presupuesto = models.ForeignKey(
+        Presupuesto,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='solicitudes',
+    )
+    id_obra = models.OneToOneField(
+        Obra,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='solicitud_origen',
+    )
+
+    class Meta:
+        db_table = 'obras_solicitud_servicio'
+        ordering = ['-fecha_creacion', '-id']
+
+    def __str__(self):
+        return f"Solicitud #{self.id} - {self.nombre} ({self.estado})"
