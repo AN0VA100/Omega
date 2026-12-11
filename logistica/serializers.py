@@ -44,6 +44,16 @@ class ArticuloSerializer(serializers.ModelSerializer):
             'ultimo_costo',
         ]
 
+    def validate_precio_lista_vigente(self, value: int) -> int:
+        if value < 0:
+            raise serializers.ValidationError("El precio de lista no puede ser negativo.")
+        return value
+
+    def validate_stock_minimo(self, value):
+        if value < 0:
+            raise serializers.ValidationError("El stock mínimo no puede ser negativo.")
+        return value
+
 
 class CardexSerializer(serializers.ModelSerializer):
     """Serializador explícito para los movimientos inmutables del Cardex."""
@@ -77,6 +87,13 @@ class CardexSerializer(serializers.ModelSerializer):
 
     def validate(self, data: dict) -> dict:
         tipo = data.get('tipo_movimiento')
+
+        if data.get('cantidad') is not None and data['cantidad'] <= 0:
+            raise serializers.ValidationError({"cantidad": "La cantidad debe ser mayor a 0."})
+        if data.get('precio_unitario') is not None and data['precio_unitario'] < 0:
+            raise serializers.ValidationError({"precio_unitario": "El precio unitario no puede ser negativo."})
+        if tipo != Cardex.TIPO_REVERSA:
+            data.pop('id_movimiento_original', None)
 
         # 1. Validación de Egresos
         if tipo == Cardex.TIPO_EGRESO and not data.get('id_obra'):

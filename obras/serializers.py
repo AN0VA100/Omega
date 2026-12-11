@@ -1,9 +1,13 @@
 """
 Serializadores explícitos para el módulo Obras.
 """
+import base64
+import binascii
 import re
 import os
+from decimal import Decimal
 from rest_framework import serializers
+from core.models import Rol
 from .models import (
     ClienteMandante,
     ContactoCliente,
@@ -20,6 +24,7 @@ from .services import (
     calcular_subtotal_detalle,
     calcular_analisis_teorico_presupuesto,
     recalcular_totales_presupuesto,
+    es_tecnico,
 )
 
 
@@ -33,6 +38,17 @@ def _obtener_nombre_usuario(usuario) -> str | None:
     if not usuario:
         return None
     return getattr(usuario, 'nombre', None) or usuario.get_full_name() or getattr(usuario, 'email', str(usuario))
+
+
+MAX_COSTO_HORA = 10_000_000
+
+
+def _validar_costo_hora_tecnico(value: int) -> int:
+    if value < 0:
+        raise serializers.ValidationError("El costo por hora del técnico no puede ser negativo.")
+    if value > MAX_COSTO_HORA:
+        raise serializers.ValidationError("El costo por hora del técnico excede el máximo permitido.")
+    return value
 
 
 class EvidenciaHojaServicioUploadSerializer(serializers.Serializer):
@@ -50,6 +66,34 @@ class EvidenciaHojaServicioUploadSerializer(serializers.Serializer):
             raise serializers.ValidationError("Formato no permitido. Use JPG, PNG o WebP.")
 
         return archivo
+
+class ComprobanteGastoUploadSerializer(serializers.Serializer):
+    MAX_BYTES = 5 * 1024 * 1024  # 5 MB
+    EXTENSIONES_PERMITIDAS = {'.jpg', '.jpeg', '.png', '.webp', '.pdf'}
+
+    archivo = serializers.FileField(required=True, allow_empty_file=False)
+
+    def validate_archivo(self, archivo):
+        if archivo.size > self.MAX_BYTES:
+            raise serializers.ValidationError("El comprobante debe pesar como máximo 5 MB.")
+
+        _, ext = os.path.splitext(archivo.name.lower())
+        if ext not in self.EXTENSIONES_PERMITIDAS:
+            raise serializers.ValidationError("Formato no permitido. Use JPG, PNG, WebP o PDF.")
+
+        cabecera = archivo.read(12)
+        archivo.seek(0)
+        firmas_ok = {
+            '.pdf': cabecera.startswith(b'%PDF-'),
+            '.png': cabecera.startswith(b'\x89PNG\r\n\x1a\n'),
+            '.jpg': cabecera.startswith(b'\xff\xd8\xff'),
+            '.jpeg': cabecera.startswith(b'\xff\xd8\xff'),
+            '.webp': cabecera[:4] == b'RIFF' and cabecera[8:12] == b'WEBP',
+        }
+        if not firmas_ok[ext]:
+            raise serializers.ValidationError("El contenido del archivo no corresponde a su extensión.")
+        return archivo
+
 
 class ObraActivaLookupSerializer(serializers.ModelSerializer):
     label = serializers.SerializerMethodField(read_only=True)
@@ -136,17 +180,40 @@ class PresupuestoSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'id_cliente', 'estado', 'costo_teorico_total', 'precio_venta_neto',
             'iva_estimado', 'monto_total', 'margen_objetivo_porcentaje',
-            'factor_imprevistos_porcentaje', 'detalles', 'analisis_teorico',
+            'factor_imprevistos_porcentaje', 'costo_hora_tecnico', 'detalles', 'analisis_teorico',
         ]
         read_only_fields = ['id', 'costo_teorico_total', 'iva_estimado', 'monto_total', 'detalles', 'analisis_teorico']
 
     def get_analisis_teorico(self, obj: Presupuesto) -> dict:
         return calcular_analisis_teorico_presupuesto(obj)
 
+    # Tope para que neto + IVA quepa en un IntegerField.
+    MAX_PRECIO_NETO = 1_800_000_000
+
     def validate_precio_venta_neto(self, value: int) -> int:
         if value < 0:
             raise serializers.ValidationError("El precio de venta neto no puede ser negativo.")
+        if value > self.MAX_PRECIO_NETO:
+            raise serializers.ValidationError("El precio de venta neto excede el máximo permitido.")
         return value
+
+    def validate_margen_objetivo_porcentaje(self, value: Decimal) -> Decimal:
+        if value < Decimal('0') or value >= Decimal('95'):
+            raise serializers.ValidationError("El margen objetivo debe estar entre 0% y 94.99%.")
+        return value
+
+    def validate_costo_hora_tecnico(self, value: int) -> int:
+        return _validar_costo_hora_tecnico(value)
+
+    def validate_factor_imprevistos_porcentaje(self, value: Decimal) -> Decimal:
+        if value < Decimal('0') or value > Decimal('100'):
+            raise serializers.ValidationError("El factor de imprevistos debe estar entre 0% y 100%.")
+        return value
+
+    def validate(self, attrs):
+        if self.instance is None and attrs.get('estado', Presupuesto.ESTADO_PENDIENTE) != Presupuesto.ESTADO_PENDIENTE:
+            raise serializers.ValidationError({"estado": "Un presupuesto nuevo debe crearse en estado 'Pendiente'."})
+        return attrs
 
     def create(self, validated_data):
         presupuesto = super().create(validated_data)
@@ -193,6 +260,11 @@ class GastoObraSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("El monto del gasto debe ser mayor a $0 CLP.")
         return value
 
+    def validate_ruta_comprobante(self, value: str | None) -> str | None:
+        if value and (re.search(r'[\x00-\x1f\x7f]', value) or re.match(r'\s*(javascript|data|vbscript):', value, re.I)):
+            raise serializers.ValidationError("La ruta del comprobante no es válida.")
+        return value
+
 
 class ValidarGastoObraSerializer(serializers.Serializer):
     estado_aprobacion = serializers.ChoiceField(choices=[GastoObra.ESTADO_APROBADO, GastoObra.ESTADO_RECHAZADO])
@@ -236,18 +308,104 @@ class HojaServicioSerializer(serializers.ModelSerializer):
         fields = ['id', 'client_uuid', 'id_obra', 'fecha_servicio', 'ruta_fotografia', 'firma_canvas_base64', 'estado_firma']
         read_only_fields = ['id', 'fecha_servicio']
 
+    MAX_FIRMA_CHARS = 2_000_000
+    PREFIJO_FIRMA = 'data:image/png;base64,'
+
+    def validate_firma_canvas_base64(self, value: str | None) -> str | None:
+        if not value:
+            return value
+        if len(value) > self.MAX_FIRMA_CHARS:
+            raise serializers.ValidationError("La firma excede el tamaño máximo permitido.")
+        if not value.startswith(self.PREFIJO_FIRMA):
+            raise serializers.ValidationError("La firma debe ser una imagen PNG en Base64.")
+        try:
+            contenido = base64.b64decode(value[len(self.PREFIJO_FIRMA):], validate=True)
+        except (binascii.Error, ValueError):
+            raise serializers.ValidationError("La firma no es un Base64 válido.")
+        if not contenido:
+            raise serializers.ValidationError("La firma está vacía.")
+        return value
+
+    def validate(self, attrs):
+        if attrs.get('estado_firma') and not attrs.get('firma_canvas_base64'):
+            raise serializers.ValidationError({"firma_canvas_base64": "Una hoja firmada requiere la firma del cliente."})
+        return attrs
+
 
 class HorasTrabajadasSerializer(serializers.ModelSerializer):
+    client_uuid = serializers.UUIDField(required=False, allow_null=True)
+    costo_hora = serializers.IntegerField(required=False)
+
     class Meta:
         model = HorasTrabajadas
-        fields = ['id', 'id_obra', 'id_tecnico', 'cantidad_horas', 'costo_hora']
+        fields = ['id', 'client_uuid', 'id_obra', 'id_tecnico', 'cantidad_horas', 'costo_hora']
+
+    def validate_cantidad_horas(self, value: Decimal) -> Decimal:
+        if value <= 0 or value > 24:
+            raise serializers.ValidationError("Las horas deben ser mayores a 0 y no superar 24 por jornada.")
+        return value
+
+    def validate_costo_hora(self, value: int) -> int:
+        if value < 0:
+            raise serializers.ValidationError("El costo por hora no puede ser negativo.")
+        return value
+
+    def to_representation(self, instance):
+        datos = super().to_representation(instance)
+        request = self.context.get('request')
+        if request is not None and es_tecnico(request.user):
+            datos.pop('costo_hora', None)
+        return datos
 
 
 class ObraSerializer(serializers.ModelSerializer):
     class Meta:
         model = Obra
-        fields = ['id', 'id_presupuesto', 'id_cliente', 'id_tecnico', 'tipo_servicio', 'estado', 'fecha_creacion']
+        fields = ['id', 'id_presupuesto', 'id_cliente', 'id_tecnico', 'tipo_servicio', 'estado', 'fecha_creacion', 'costo_hora_tecnico']
         read_only_fields = ['id', 'fecha_creacion']
+
+    def validate_costo_hora_tecnico(self, value: int) -> int:
+        return _validar_costo_hora_tecnico(value)
+
+    def create(self, validated_data):
+        presupuesto = validated_data.get('id_presupuesto')
+        if presupuesto and 'costo_hora_tecnico' not in validated_data:
+            validated_data['costo_hora_tecnico'] = presupuesto.costo_hora_tecnico
+        return super().create(validated_data)
+
+    def to_representation(self, instance):
+        datos = super().to_representation(instance)
+        request = self.context.get('request')
+        if request is not None and es_tecnico(request.user):
+            datos.pop('costo_hora_tecnico', None)
+        return datos
+
+    def validate(self, attrs):
+        obra = self.instance
+        presupuesto = attrs.get('id_presupuesto', obra.id_presupuesto if obra else None)
+        cliente = attrs.get('id_cliente', obra.id_cliente if obra else None)
+
+        if obra is None:
+            if attrs.get('estado', Obra.ESTADO_PROCESO) != Obra.ESTADO_PROCESO:
+                raise serializers.ValidationError({"estado": "Una obra nueva debe crearse 'En proceso'."})
+        else:
+            if cliente != obra.id_cliente:
+                raise serializers.ValidationError({"id_cliente": "No se puede cambiar el cliente de una obra."})
+            if obra.id_presupuesto_id and presupuesto != obra.id_presupuesto:
+                raise serializers.ValidationError({"id_presupuesto": "No se puede cambiar el presupuesto de una obra."})
+
+        if presupuesto and (obra is None or presupuesto != obra.id_presupuesto):
+            if presupuesto.estado != Presupuesto.ESTADO_APROBADO or presupuesto.id_cliente_id != cliente.pk:
+                raise serializers.ValidationError(
+                    {"id_presupuesto": "El presupuesto debe estar aprobado y pertenecer al mismo cliente."}
+                )
+
+        tecnico = attrs.get('id_tecnico')
+        if tecnico and (obra is None or tecnico != obra.id_tecnico):
+            if not tecnico.estado_activo or not tecnico.rol or tecnico.rol.nombre_rol != Rol.TECNICO:
+                raise serializers.ValidationError({"id_tecnico": "Debe asignar un usuario activo con perfil Técnico."})
+
+        return attrs
 
 
 class SolicitudServicioPublicCreateSerializer(serializers.ModelSerializer):

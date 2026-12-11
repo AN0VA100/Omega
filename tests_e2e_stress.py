@@ -183,7 +183,7 @@ class OmegaE2EAndStressTests(TransactionTestCase):
 
         # 10. Hoja Servicio
         res_hoja = client_tec.post(reverse('obras:hojas_servicio_list_create'), {
-            'id_obra': self.obra.id, 'estado_firma': True, 'firma_canvas_base64': 'data:img'
+            'id_obra': self.obra.id, 'estado_firma': True, 'firma_canvas_base64': 'data:image/png;base64,iVBORw0KGgo='
         })
         self.assertEqual(res_hoja.status_code, 201)
 

@@ -28,6 +28,70 @@ Usuario = get_user_model()
 IVA_CHILE = Decimal('0.19')
 
 
+ESTADOS_OBRA_CERRADA = (Obra.ESTADO_FINALIZADA, Obra.ESTADO_CANCELADA)
+
+
+def es_tecnico(usuario) -> bool:
+    return bool(not usuario.is_superuser and usuario.rol and usuario.rol.nombre_rol == Rol.TECNICO)
+
+
+def bloquear_obra_operable(obra_id: int, usuario) -> Obra:
+    """Bloquea la obra y exige que esté abierta y, para un Técnico, asignada a él. Requiere transacción."""
+    obra = Obra.objects.select_for_update().get(pk=obra_id)
+    if es_tecnico(usuario) and obra.id_tecnico_id != usuario.pk:
+        raise PermissionDenied("Solo puede registrar operaciones en obras asignadas a su usuario.")
+    if obra.estado in ESTADOS_OBRA_CERRADA:
+        raise ValidationError({"id_obra": f"La obra está en estado '{obra.estado}' y no admite nuevos registros."})
+    return obra
+
+
+def signo_consumo(mov: Cardex) -> int:
+    """+1 si el movimiento consume material de la obra, -1 si lo repone, 0 si no le afecta."""
+    if mov.tipo_movimiento == Cardex.TIPO_EGRESO:
+        return 1
+    if mov.tipo_movimiento == Cardex.TIPO_DEVOLUCION:
+        return -1
+    if mov.tipo_movimiento == Cardex.TIPO_REVERSA and mov.id_movimiento_original:
+        return {Cardex.TIPO_EGRESO: -1, Cardex.TIPO_DEVOLUCION: 1}.get(mov.id_movimiento_original.tipo_movimiento, 0)
+    return 0
+
+
+def reserva_pendiente(presupuesto_id: int, articulo_id: int) -> Decimal:
+    """Cantidad cotizada de un artículo que aún no ha sido consumida por las obras del presupuesto."""
+    reservado = DetallePresupuesto.objects.filter(
+        presupuesto_id=presupuesto_id, articulo_id=articulo_id, tipo_item=DetallePresupuesto.TIPO_MATERIAL,
+    ).aggregate(total=Sum('cantidad'))['total'] or Decimal('0.00')
+    movimientos = Cardex.objects.filter(
+        Q(id_obra__id_presupuesto_id=presupuesto_id)
+        | Q(tipo_movimiento=Cardex.TIPO_REVERSA, id_movimiento_original__id_obra__id_presupuesto_id=presupuesto_id),
+        id_articulo_id=articulo_id,
+    ).select_related('id_movimiento_original')
+    consumido = sum((m.cantidad * signo_consumo(m) for m in movimientos), Decimal('0.00'))
+    return max(reservado - max(consumido, Decimal('0.00')), Decimal('0.00'))
+
+
+def ajustar_reserva_por_cambio_estado(obra: Obra, estado_anterior: str) -> None:
+    """Libera la reserva pendiente al cerrar la obra y la repone si se reabre. Requiere transacción."""
+    cerrada = obra.estado in ESTADOS_OBRA_CERRADA
+    presupuesto = obra.id_presupuesto
+    if cerrada == (estado_anterior in ESTADOS_OBRA_CERRADA):
+        return
+    if not presupuesto or presupuesto.estado != Presupuesto.ESTADO_APROBADO:
+        return
+    # Si otra obra abierta comparte el presupuesto, la reserva sigue vigente.
+    if Obra.objects.filter(id_presupuesto=presupuesto).exclude(pk=obra.pk).exclude(estado__in=ESTADOS_OBRA_CERRADA).exists():
+        return
+
+    articulo_ids = presupuesto.detalles.filter(
+        tipo_item=DetallePresupuesto.TIPO_MATERIAL, articulo__isnull=False,
+    ).values_list('articulo_id', flat=True)
+    for articulo in Articulo.objects.select_for_update().filter(pk__in=list(articulo_ids)).order_by('pk'):
+        pendiente = reserva_pendiente(presupuesto.pk, articulo.pk)
+        ajuste = -pendiente if cerrada else pendiente
+        articulo.stock_comprometido = max(articulo.stock_comprometido + ajuste, Decimal('0.00'))
+        articulo.save(update_fields=['stock_comprometido'])
+
+
 def calcular_subtotal_detalle(detalle: DetallePresupuesto) -> int:
     """Calcula el costo neto redondeado a CLP de una línea de presupuesto."""
     return int(round(detalle.cantidad * Decimal(detalle.costo_unitario_estimado)))
@@ -93,9 +157,14 @@ def calcular_analisis_teorico_presupuesto(presupuesto: Presupuesto) -> dict:
     }
 
 
-def calcular_sugerencia_precio_presupuesto(presupuesto_id: int, margen_objetivo: Decimal | None = None, imprevistos: Decimal | None = None, aplicar: bool = False) -> dict:
+@transaction.atomic
+def calcular_sugerencia_precio_presupuesto(presupuesto_id: int, margen_objetivo: Decimal | None = None, imprevistos: Decimal | None = None, aplicar: bool = False, usuario=None) -> dict:
     """Calcula y opcionalmente aplica el precio sugerido en el presupuesto."""
-    presupuesto = get_object_or_404(Presupuesto.objects.prefetch_related('detalles'), pk=presupuesto_id)
+    queryset = Presupuesto.objects.prefetch_related('detalles')
+    if aplicar:
+        queryset = queryset.select_for_update()
+    presupuesto = get_object_or_404(queryset, pk=presupuesto_id)
+    precio_anterior = presupuesto.precio_venta_neto
 
     if margen_objetivo is not None:
         if margen_objetivo < Decimal('0.00') or margen_objetivo >= Decimal('95.00'):
@@ -117,6 +186,13 @@ def calcular_sugerencia_precio_presupuesto(presupuesto_id: int, margen_objetivo:
         recalcular_totales_presupuesto(presupuesto, persistir=False)
         presupuesto.save(update_fields=['margen_objetivo_porcentaje', 'factor_imprevistos_porcentaje', 'costo_teorico_total', 'precio_venta_neto', 'iva_estimado', 'monto_total'])
         analisis = calcular_analisis_teorico_presupuesto(presupuesto)
+        LogAuditoria.objects.create(
+            usuario=usuario,
+            tabla_afectada='obras_presupuesto',
+            tipo_operacion=LogAuditoria.OP_UPDATE,
+            valor_anterior={'id_presupuesto': presupuesto.id, 'precio_venta_neto': precio_anterior},
+            valor_nuevo={'id_presupuesto': presupuesto.id, 'precio_venta_neto': presupuesto.precio_venta_neto},
+        )
 
     return analisis
 
@@ -152,6 +228,8 @@ def aprobar_presupuesto_y_generar_obra(presupuesto_id: int, tecnico_id: int | No
             raise ValidationError({"tecnico_id": f"El técnico ID {tecnico_id} no existe."})
         if not tecnico.is_active:
             raise ValidationError({"tecnico_id": "El técnico seleccionado se encuentra inactivo."})
+        if not tecnico.rol or tecnico.rol.nombre_rol != Rol.TECNICO:
+            raise ValidationError({"tecnico_id": "El usuario seleccionado no tiene perfil Técnico."})
 
     estado_anterior = presupuesto.estado
     presupuesto.estado = Presupuesto.ESTADO_APROBADO
@@ -163,6 +241,7 @@ def aprobar_presupuesto_y_generar_obra(presupuesto_id: int, tecnico_id: int | No
         id_tecnico=tecnico,
         tipo_servicio=tipo_servicio.strip(),
         estado=Obra.ESTADO_PROCESO,
+        costo_hora_tecnico=presupuesto.costo_hora_tecnico,
     )
 
     cuenta = CuentaObra.objects.create(
@@ -173,7 +252,7 @@ def aprobar_presupuesto_y_generar_obra(presupuesto_id: int, tecnico_id: int | No
     )
 
     materiales_reservados = []
-    for item in detalles:
+    for item in sorted(detalles, key=lambda d: d.articulo_id or 0):
         if item.tipo_item == DetallePresupuesto.TIPO_MATERIAL and item.articulo_id:
             articulo = Articulo.objects.select_for_update().get(pk=item.articulo_id)
             comprometido_actual = articulo.stock_comprometido or Decimal('0.00')
@@ -217,11 +296,14 @@ def aprobar_presupuesto_y_generar_obra(presupuesto_id: int, tecnico_id: int | No
 @transaction.atomic
 def registrar_gasto_obra(obra_id: int, validated_data: dict, usuario) -> GastoObra:
     """Registra una rendición de gasto operacional en estado PENDIENTE y audita el evento."""
-    obra = get_object_or_404(Obra, pk=obra_id)
+    obra = get_object_or_404(Obra.objects.select_for_update(), pk=obra_id)
 
-    if not usuario.is_superuser and usuario.rol and usuario.rol.nombre_rol == Rol.TECNICO:
-        if obra.id_tecnico_id != usuario.pk:
-            raise PermissionDenied("Solo puede rendir gastos en obras asignadas a su usuario.")
+    if es_tecnico(usuario) and obra.id_tecnico_id != usuario.pk:
+        raise PermissionDenied("Solo puede rendir gastos en obras asignadas a su usuario.")
+
+    # Administración puede rendir documentos rezagados de una obra Finalizada; el Técnico no.
+    if obra.estado == Obra.ESTADO_CANCELADA or (es_tecnico(usuario) and obra.estado == Obra.ESTADO_FINALIZADA):
+        raise ValidationError({"obra": f"La obra está en estado '{obra.estado}' y no admite rendiciones."})
 
     gasto = GastoObra.objects.create(
         obra=obra,
@@ -393,22 +475,15 @@ def calcular_rentabilidad_y_finanzas_obra(obra: Obra) -> dict:
     ingreso_neto = presupuesto.precio_venta_neto if presupuesto else 0
 
     # 1. Costo Real Materiales (Egresos - Devoluciones - Reversas en Cardex)
-    tipo_egreso = getattr(Cardex, 'TIPO_EGRESO', 'Egreso')
-    tipo_devolucion = getattr(Cardex, 'TIPO_DEVOLUCION', 'Devolucion')
-    tipo_reversa = getattr(Cardex, 'TIPO_REVERSA', 'Reversa')
+    movimientos_cardex = Cardex.objects.filter(
+        Q(id_obra=obra.id)
+        | Q(tipo_movimiento=Cardex.TIPO_REVERSA, id_movimiento_original__id_obra=obra.id)
+    ).select_related('id_movimiento_original')
 
-    movimientos_cardex = Cardex.objects.filter(id_obra=obra.id)
-    egresos_materiales = 0
-    devoluciones_materiales = 0
-
-    for mov in movimientos_cardex:
-        subtotal_mov = int(round(mov.cantidad * Decimal(mov.precio_unitario)))
-        if mov.tipo_movimiento == tipo_egreso:
-            egresos_materiales += subtotal_mov
-        elif mov.tipo_movimiento in (tipo_devolucion, tipo_reversa):
-            devoluciones_materiales += subtotal_mov
-
-    costo_materiales_real = max(egresos_materiales - devoluciones_materiales, 0)
+    costo_materiales_real = max(sum(
+        signo_consumo(mov) * int(round(mov.cantidad * Decimal(mov.precio_unitario)))
+        for mov in movimientos_cardex
+    ), 0)
 
     # 2. Costo Real Mano de Obra
     costo_mano_obra_real = sum(

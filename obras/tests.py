@@ -183,7 +183,8 @@ class ObrasFuncionalTests(ObrasBaseTestCase):
         self.client.force_authenticate(user=self.tecnico1)
         uid = str(uuid.uuid4())
 
-        payload = {'client_uuid': uid, 'id_obra': self.obra_tec1.id, 'estado_firma': True}
+        payload = {'client_uuid': uid, 'id_obra': self.obra_tec1.id, 'estado_firma': True,
+                   'firma_canvas_base64': 'data:image/png;base64,iVBORw0KGgo='}
 
         res1 = self.client.post(self.hojas_servicio_url, payload)
         self.assertEqual(res1.status_code, status.HTTP_201_CREATED)

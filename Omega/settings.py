@@ -85,6 +85,10 @@ REST_FRAMEWORK = {
     ),
 }
 
+# Nº de proxies delante de Django; sin él, el throttle por IP confía en todo X-Forwarded-For.
+if os.environ.get('NUM_PROXIES'):
+    REST_FRAMEWORK['NUM_PROXIES'] = int(os.environ['NUM_PROXIES'])
+
 SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(minutes=15),  # Token corto para control de inactividad
     'REFRESH_TOKEN_LIFETIME': timedelta(days=1),     # Renovación máxima diaria

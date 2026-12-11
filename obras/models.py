@@ -55,6 +55,8 @@ class Presupuesto(models.Model):
 
     margen_objetivo_porcentaje = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('30.00'))
     factor_imprevistos_porcentaje = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('5.00'))
+    # Tarifa CLP por hora del técnico; la obra la hereda al aprobarse el presupuesto.
+    costo_hora_tecnico = models.IntegerField(default=15000)
 
     class Meta:
         db_table = 'obras_presupuesto'
@@ -112,6 +114,8 @@ class Obra(models.Model):
     tipo_servicio = models.CharField(max_length=100)
     estado = models.CharField(max_length=30, choices=ESTADO_CHOICES, default=ESTADO_PROCESO)
     fecha_creacion = models.DateField(auto_now_add=True)
+    # Tarifa CLP por hora del técnico (se asigna a cada HorasTrabajadas en el servidor).
+    costo_hora_tecnico = models.IntegerField(default=15000)
 
     class Meta:
         db_table = 'obras_obra'
@@ -256,6 +260,7 @@ class HojaServicio(models.Model):
 
 class HorasTrabajadas(models.Model):
     id = models.AutoField(primary_key=True)
+    client_uuid = models.UUIDField(unique=True, null=True, blank=True)
     id_obra = models.ForeignKey(Obra, on_delete=models.CASCADE, related_name='horas_trabajadas')
     id_tecnico = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
 

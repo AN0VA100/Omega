@@ -8,7 +8,8 @@ from django.core.files.storage import default_storage
 from rest_framework.parsers import FormParser, MultiPartParser
 
 from django.db import IntegrityError, transaction
-from django.db.models import Q
+from django.db.models import DecimalField, F, Q, Sum, Value
+from django.db.models.functions import Coalesce
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -61,9 +62,13 @@ from .serializers import (
     SugerirPrecioSerializer,
     ValidarGastoObraSerializer,
     EvidenciaHojaServicioUploadSerializer,
+    ComprobanteGastoUploadSerializer,
 )
 from .services import (
     actualizar_seguimiento_solicitud,
+    ajustar_reserva_por_cambio_estado,
+    bloquear_obra_operable,
+    es_tecnico,
     anular_pago_obra,
     aprobar_presupuesto_y_generar_obra,
     calcular_rentabilidad_y_finanzas_obra,
@@ -77,6 +82,21 @@ from .services import (
     registrar_pago_obra,
     validar_gasto_obra,
 )
+
+
+def _auditar(usuario, tabla, operacion, anterior=None, nuevo=None):
+    LogAuditoria.objects.create(
+        usuario=usuario, tabla_afectada=tabla, tipo_operacion=operacion,
+        valor_anterior=anterior, valor_nuevo=nuevo,
+    )
+
+
+def _snapshot_obra(obra: Obra) -> dict:
+    return {
+        'id_obra': obra.id, 'estado': obra.estado, 'id_tecnico': obra.id_tecnico_id,
+        'id_presupuesto': obra.id_presupuesto_id, 'id_cliente': obra.id_cliente_id,
+        'tipo_servicio': obra.tipo_servicio, 'costo_hora_tecnico': obra.costo_hora_tecnico,
+    }
 
 
 class SolicitudPublicaIPThrottle(SimpleRateThrottle):
@@ -101,7 +121,9 @@ class MisObrasActivasLookupView(generics.ListAPIView):
     def get_queryset(self):
         usuario = self.request.user
         qs = Obra.objects.filter(estado=Obra.ESTADO_PROCESO).select_related('id_cliente')
-        if not usuario.is_superuser and usuario.rol and usuario.rol.nombre_rol == Rol.TECNICO:
+        if not usuario.is_superuser and not usuario.rol:
+            return qs.none()
+        if es_tecnico(usuario):
             qs = qs.filter(id_tecnico=usuario)
         return qs.order_by('-id')
 
@@ -113,7 +135,7 @@ class ClienteMandanteLookupView(generics.ListAPIView):
 
     def get_queryset(self):
         usuario = self.request.user
-        if not usuario.is_superuser and usuario.rol and usuario.rol.nombre_rol == Rol.TECNICO:
+        if not usuario.is_superuser and (not usuario.rol or usuario.rol.nombre_rol == Rol.TECNICO):
             raise PermissionDenied("No tiene permisos para consultar clientes mandantes.")
         return ClienteMandante.objects.order_by('razon_social')
 
@@ -122,6 +144,12 @@ class ClienteMandanteListCreateAPIView(generics.ListCreateAPIView):
     queryset = ClienteMandante.objects.all().order_by('id')
     serializer_class = ClienteMandanteSerializer
     permission_classes = [CanAccessCotizacionesObra]
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        cliente = serializer.save()
+        _auditar(self.request.user, 'obras_cliente_mandante', LogAuditoria.OP_INSERT,
+                 nuevo={'id_cliente': cliente.id, 'rut': cliente.rut, 'razon_social': cliente.razon_social})
 
 
 class PresupuestoListCreateAPIView(generics.ListCreateAPIView):
@@ -135,9 +163,18 @@ class PresupuestoDetailAPIView(generics.RetrieveUpdateAPIView):
     serializer_class = PresupuestoSerializer
     permission_classes = [CanAccessCotizacionesObra]
 
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if self.request.method in ('PUT', 'PATCH'):
+            queryset = queryset.select_for_update()
+        return queryset
+
     @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
+
     def perform_update(self, serializer):
-        instancia_previa = self.get_object()
+        instancia_previa = serializer.instance  # fila bloqueada en update()
         estado_anterior = instancia_previa.estado
         precio_anterior = instancia_previa.precio_venta_neto
 
@@ -147,8 +184,14 @@ class PresupuestoDetailAPIView(generics.RetrieveUpdateAPIView):
         if estado_anterior == Presupuesto.ESTADO_APROBADO:
             if nuevo_estado == Presupuesto.ESTADO_PENDIENTE:
                 raise ValidationError({"estado": "Un presupuesto 'Aprobado' no puede retroceder al estado 'Pendiente'."})
+            if nuevo_estado != estado_anterior:
+                raise ValidationError({"estado": "Un presupuesto 'Aprobado' no puede cambiar de estado."})
+            if serializer.validated_data.get('id_cliente', instancia_previa.id_cliente) != instancia_previa.id_cliente:
+                raise ValidationError({"id_cliente": "No se puede cambiar el cliente de un presupuesto aprobado."})
             if nuevo_precio != precio_anterior:
                 raise ValidationError({"precio_venta_neto": "No se puede alterar el precio de un presupuesto ya aprobado."})
+            if serializer.validated_data.get('costo_hora_tecnico', instancia_previa.costo_hora_tecnico) != instancia_previa.costo_hora_tecnico:
+                raise ValidationError({"costo_hora_tecnico": "Presupuesto aprobado: ajuste la tarifa directamente en la obra."})
 
         if nuevo_estado == Presupuesto.ESTADO_APROBADO and estado_anterior != Presupuesto.ESTADO_APROBADO:
             raise ValidationError({"estado": "Para aprobar un presupuesto y generar su obra utilice POST /api/obras/presupuestos/<id>/aprobar/."})
@@ -246,6 +289,7 @@ class PresupuestoSugerirPrecioView(generics.GenericAPIView):
             margen_objetivo=serializer.validated_data.get('margen_objetivo'),
             imprevistos=serializer.validated_data.get('imprevistos'),
             aplicar=serializer.validated_data.get('aplicar', False),
+            usuario=request.user,
         )
         return Response(analisis, status=status.HTTP_200_OK)
 
@@ -279,6 +323,11 @@ class ObraListCreateAPIView(generics.ListCreateAPIView):
             return Obra.objects.filter(id_tecnico=usuario).order_by('-fecha_creacion')
         return Obra.objects.all().order_by('-fecha_creacion')
 
+    @transaction.atomic
+    def perform_create(self, serializer):
+        obra = serializer.save()
+        _auditar(self.request.user, 'obras_obra', LogAuditoria.OP_INSERT, nuevo=_snapshot_obra(obra))
+
 
 class ObraDetailAPIView(generics.RetrieveUpdateAPIView):
     serializer_class = ObraSerializer
@@ -286,10 +335,14 @@ class ObraDetailAPIView(generics.RetrieveUpdateAPIView):
 
     def get_queryset(self):
         usuario = self.request.user
-        if not usuario.is_superuser and usuario.rol and usuario.rol.nombre_rol == Rol.TECNICO:
-            return Obra.objects.filter(id_tecnico=usuario)
-        return Obra.objects.all()
+        queryset = Obra.objects.all()
+        if self.request.method in ('PUT', 'PATCH'):
+            queryset = queryset.select_for_update()
+        if es_tecnico(usuario):
+            return queryset.filter(id_tecnico=usuario)
+        return queryset
 
+    @transaction.atomic
     def update(self, request, *args, **kwargs):
         partial = kwargs.pop('partial', False)
         instance = self.get_object()
@@ -297,11 +350,18 @@ class ObraDetailAPIView(generics.RetrieveUpdateAPIView):
         serializer.is_valid(raise_exception=True)
 
         nuevo_estado = serializer.validated_data.get('estado')
+        estado_anterior = instance.estado
+        anterior = _snapshot_obra(instance)
+
+        if estado_anterior == Obra.ESTADO_FINALIZADA and nuevo_estado not in (None, estado_anterior):
+            usuario = request.user
+            if not usuario.is_superuser and (not usuario.rol or usuario.rol.nombre_rol != Rol.ADMIN_GENERAL):
+                raise PermissionDenied("Solo el Administrador General puede reabrir una obra Finalizada.")
 
         if nuevo_estado == Obra.ESTADO_FINALIZADA and instance.estado != Obra.ESTADO_FINALIZADA:
             errores = []
 
-            if not instance.id_tecnico:
+            if not serializer.validated_data.get('id_tecnico', instance.id_tecnico):
                 errores.append("La obra no tiene un técnico asignado.")
 
             if not instance.hojas_servicio.filter(estado_firma=True).exists():
@@ -310,7 +370,15 @@ class ObraDetailAPIView(generics.RetrieveUpdateAPIView):
             if not instance.horas_trabajadas.exists():
                 errores.append("La obra no tiene registro de horas trabajadas imputadas.")
 
-            tiene_egresos = Cardex.objects.filter(id_obra=instance.id, tipo_movimiento=Cardex.TIPO_EGRESO).exists()
+            # Un egreso reversado por completo no cuenta como consumo de la obra.
+            tiene_egresos = Cardex.objects.filter(
+                id_obra=instance.id, tipo_movimiento=Cardex.TIPO_EGRESO,
+            ).annotate(
+                reversado=Coalesce(
+                    Sum('reversas__cantidad', filter=Q(reversas__tipo_movimiento=Cardex.TIPO_REVERSA)),
+                    Value(0), output_field=DecimalField(max_digits=10, decimal_places=2),
+                ),
+            ).filter(cantidad__gt=F('reversado')).exists()
             if not tiene_egresos:
                 errores.append("La obra carece de egresos de materiales registrados en el Cardex de Bodega.")
 
@@ -318,6 +386,11 @@ class ObraDetailAPIView(generics.RetrieveUpdateAPIView):
                 return Response({"errores": errores}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
 
         self.perform_update(serializer)
+        obra = serializer.instance
+        ajustar_reserva_por_cambio_estado(obra, estado_anterior)
+        nuevo = _snapshot_obra(obra)
+        if nuevo != anterior:
+            _auditar(request.user, 'obras_obra', LogAuditoria.OP_UPDATE, anterior=anterior, nuevo=nuevo)
         return Response(serializer.data)
 
 
@@ -435,6 +508,19 @@ class HojaServicioListCreateAPIView(generics.ListCreateAPIView):
     serializer_class = HojaServicioSerializer
     permission_classes = [CanManageTerreno]
 
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if es_tecnico(self.request.user):
+            return queryset.filter(id_obra__id_tecnico=self.request.user)
+        return queryset
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        bloquear_obra_operable(serializer.validated_data['id_obra'].pk, self.request.user)
+        hoja = serializer.save()
+        _auditar(self.request.user, 'obras_hoja_servicio', LogAuditoria.OP_INSERT,
+                 nuevo={'id_hoja': hoja.id, 'id_obra': hoja.id_obra_id, 'estado_firma': hoja.estado_firma})
+
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -462,6 +548,58 @@ class HorasTrabajadasListCreateAPIView(generics.ListCreateAPIView):
     serializer_class = HorasTrabajadasSerializer
     permission_classes = [CanManageTerreno]
 
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if es_tecnico(self.request.user):
+            return queryset.filter(id_obra__id_tecnico=self.request.user)
+        return queryset
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        usuario = self.request.user
+        if es_tecnico(usuario) and serializer.validated_data['id_tecnico'].pk != usuario.pk:
+            raise PermissionDenied("Solo puede registrar sus propias horas.")
+        obra = bloquear_obra_operable(serializer.validated_data['id_obra'].pk, usuario)
+        # La tarifa la resuelve el servidor; un Técnico nunca puede fijarla.
+        if es_tecnico(usuario) or 'costo_hora' not in serializer.validated_data:
+            costo_hora = obra.costo_hora_tecnico
+        else:
+            costo_hora = serializer.validated_data['costo_hora']
+        horas = serializer.save(costo_hora=costo_hora)
+        _auditar(usuario, 'obras_horas_trabajadas', LogAuditoria.OP_INSERT, nuevo={
+            'id_registro': horas.id, 'id_obra': horas.id_obra_id, 'id_tecnico': horas.id_tecnico_id,
+            'cantidad_horas': str(horas.cantidad_horas), 'costo_hora': horas.costo_hora,
+        })
+
+    def _existente_idempotente(self, client_uuid):
+        with transaction.atomic():
+            existente = HorasTrabajadas.objects.select_for_update().filter(client_uuid=client_uuid).first()
+        if existente and es_tecnico(self.request.user) and existente.id_tecnico_id != self.request.user.pk:
+            raise PermissionDenied("Solo puede registrar sus propias horas.")
+        return existente
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        client_uuid = serializer.validated_data.get('client_uuid')
+        if client_uuid:
+            existente = self._existente_idempotente(client_uuid)
+            if existente:
+                return Response(self.get_serializer(existente).data, status=status.HTTP_200_OK)
+
+        try:
+            self.perform_create(serializer)
+        except IntegrityError:
+            if client_uuid:
+                existente = self._existente_idempotente(client_uuid)
+                if existente:
+                    return Response(self.get_serializer(existente).data, status=status.HTTP_200_OK)
+            raise
+
+        headers = self.get_success_headers(serializer.data)
+        return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
+
 
 class ContactoClienteListCreateAPIView(generics.ListCreateAPIView):
     serializer_class = ContactoClienteSerializer
@@ -476,11 +614,29 @@ class ContactoClienteListCreateAPIView(generics.ListCreateAPIView):
             queryset = queryset.filter(id_cliente=int(id_cliente))
         return queryset
 
+    @transaction.atomic
+    def perform_create(self, serializer):
+        serializer.save()
+        _auditar(self.request.user, 'obras_contacto_cliente', LogAuditoria.OP_INSERT, nuevo=dict(serializer.data))
+
 
 class ContactoClienteDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
     queryset = ContactoCliente.objects.all()
     serializer_class = ContactoClienteSerializer
     permission_classes = [CanAccessCotizacionesObra]
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        anterior = dict(self.get_serializer(serializer.instance).data)
+        serializer.save()
+        _auditar(self.request.user, 'obras_contacto_cliente', LogAuditoria.OP_UPDATE,
+                 anterior=anterior, nuevo=dict(serializer.data))
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        anterior = dict(self.get_serializer(instance).data)
+        instance.delete()
+        _auditar(self.request.user, 'obras_contacto_cliente', 'DELETE', anterior=anterior)
 
 
 class SolicitudServicioPublicCreateView(generics.CreateAPIView):
@@ -580,5 +736,30 @@ class HojaServicioEvidenciaUploadView(generics.CreateAPIView):
         ruta_guardada = default_storage.save(nombre_destino, archivo)
         url_relativa = default_storage.url(ruta_guardada)
         url_absoluta = request.build_absolute_uri(url_relativa)
+
+        return Response({'url': url_absoluta}, status=status.HTTP_201_CREATED)
+
+
+class GastoComprobanteUploadView(generics.CreateAPIView):
+    """
+    Recibe un comprobante de gasto (imagen o PDF, máx. 5 MB) y devuelve su URL
+    para guardarla en GastoObra.ruta_comprobante.
+    """
+    queryset = GastoObra.objects.none()
+    serializer_class = ComprobanteGastoUploadSerializer
+    permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser]
+    http_method_names = ['post', 'options']
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        archivo = serializer.validated_data['archivo']
+        _, ext = os.path.splitext(archivo.name.lower())
+        nombre_destino = f"comprobantes_gastos/{uuid.uuid4().hex}{ext}"
+
+        ruta_guardada = default_storage.save(nombre_destino, archivo)
+        url_absoluta = request.build_absolute_uri(default_storage.url(ruta_guardada))
 
         return Response({'url': url_absoluta}, status=status.HTTP_201_CREATED)
