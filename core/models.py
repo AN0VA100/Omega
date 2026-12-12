@@ -84,12 +84,16 @@ class LogAuditoria(models.Model):
 	OP_INSERT = 'INSERT'
 	OP_UPDATE = 'UPDATE'
 	OP_REVERSA = 'REVERSA'
+	OP_DELETE = 'DELETE'
+	OP_ACCESO = 'ACCESO'
 
 	OPERACION_CHOICES = [
 
 		(OP_INSERT, 'Inserción'),
 		(OP_UPDATE, 'Actualización'),
 		(OP_REVERSA, 'Reversa / Anulación'),
+		(OP_DELETE, 'Eliminación'),
+		(OP_ACCESO, 'Acceso al sistema'),
 	
 	]
 
@@ -120,3 +124,25 @@ class LogAuditoria(models.Model):
 
 	def delete(self, *args, **kwargs):
 		raise ValueError('LogAuditoria es inmutable: no se puede eliminar.')
+
+
+class PermisoRol(models.Model):
+	"""Excepción configurable a la matriz de permisos por defecto (core/permisos.py)."""
+	rol = models.ForeignKey(Rol, on_delete=models.CASCADE, related_name='permisos')
+	codigo_accion = models.CharField(max_length=60)
+	permitido = models.BooleanField()
+
+	class Meta:
+		db_table = 'permisos_rol'
+		ordering = ['codigo_accion', 'rol_id']
+		constraints = [models.UniqueConstraint(fields=['rol', 'codigo_accion'], name='permiso_rol_unico')]
+
+
+class IntentoLogin(models.Model):
+	"""Intentos de acceso sin éxito; base del bloqueo contra fuerza bruta."""
+	username = models.CharField(max_length=150, db_index=True)
+	ip = models.CharField(max_length=200, db_index=True)
+	fecha = models.DateTimeField(auto_now_add=True, db_index=True)
+
+	class Meta:
+		db_table = 'intentos_login'

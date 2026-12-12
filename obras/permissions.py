@@ -1,133 +1,64 @@
 """
 Permisos granulares para el módulo de Obras y Terreno.
 """
-from rest_framework.permissions import SAFE_METHODS, BasePermission
-from rest_framework.request import Request
-from rest_framework.views import View
-
-from core.models import Rol
-from core.permissions import _tiene_rol
-
-ROL_CONSULTA = getattr(Rol, 'CONSULTA', 'Consulta')
+from core.permissions import PermisoPorAccion
 
 
-class CanAccessCotizacionesObra(BasePermission):
-    """
-    Bloquea completamente al Técnico y Bodega.
-    Lectura (GET): Administrador General, Administración, Supervisor y Consulta.
-    Escritura (POST, PUT, PATCH, DELETE): Administrador General, Administración y Supervisor.
-    """
+class CanAccessCotizacionesObra(PermisoPorAccion):
     message = "No tiene permisos para acceder o editar cotizaciones y clientes."
-
-    def has_permission(self, request: Request, view: View) -> bool:
-        if request.method in SAFE_METHODS:
-            return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.SUPERVISOR, ROL_CONSULTA])
-        return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.SUPERVISOR])
+    lectura = 'cotizaciones.ver'
+    escritura = 'cotizaciones.editar'
 
 
-class CanAprobarPresupuestoObra(BasePermission):
-    """
-    Permite ejecutar la conversión 1-clic de presupuesto a Obra y reserva de stock.
-    Exclusivo Administrador General y Administración.
-    """
+class CanAprobarPresupuestoObra(PermisoPorAccion):
     message = "No tiene permisos para aprobar presupuestos."
+    lectura = 'presupuestos.aprobar'
+    escritura = 'presupuestos.aprobar'
 
-    def has_permission(self, request: Request, view: View) -> bool:
-        return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION])
 
-
-class CanViewRentabilidadObra(BasePermission):
-    """
-    Permite consultar rentabilidad, desviaciones y flujo de caja de una obra.
-    Bloquea al Técnico. Permite lectura a Admin General, Administración, Supervisor y Consulta.
-    """
+class CanViewRentabilidadObra(PermisoPorAccion):
     message = "No tiene permisos para consultar la rentabilidad de obras."
+    lectura = 'rentabilidad.ver'
+    escritura = 'rentabilidad.ver'
 
-    def has_permission(self, request: Request, view: View) -> bool:
-        return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.SUPERVISOR, ROL_CONSULTA])
 
-
-class CanViewAlertasFinancieras(BasePermission):
-    """
-    Permite consultar el tablero consolidado de vencimientos y cuentas pendientes.
-    Solo Administrador General, Administración y Consulta.
-    """
+class CanViewAlertasFinancieras(PermisoPorAccion):
     message = "No tiene permisos para consultar las alertas financieras globales."
+    lectura = 'alertas_financieras.ver'
+    escritura = 'alertas_financieras.ver'
 
-    def has_permission(self, request: Request, view: View) -> bool:
-        return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, ROL_CONSULTA])
 
-
-class CanManagePagosObra(BasePermission):
-    """
-    Lectura (GET): Administrador General, Administración y Consulta.
-    Registro y anulación de pagos (POST): Exclusivo Administrador General y Administración.
-    """
+class CanManagePagosObra(PermisoPorAccion):
     message = "No tiene permisos para gestionar pagos o cobranzas de obras."
-
-    def has_permission(self, request: Request, view: View) -> bool:
-        if request.method in SAFE_METHODS:
-            return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, ROL_CONSULTA])
-        return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION])
+    lectura = 'pagos_obra.ver'
+    escritura = 'pagos_obra.registrar'
 
 
-class CanValidateGastoObra(BasePermission):
-    """
-    Permite aprobar o rechazar gastos operacionales rendidos en obra.
-    Exclusivo Administrador General y Administración.
-    """
+class CanValidateGastoObra(PermisoPorAccion):
     message = "No tiene permisos para aprobar o rechazar gastos de obra."
+    lectura = 'gastos.validar'
+    escritura = 'gastos.validar'
 
-    def has_permission(self, request: Request, view: View) -> bool:
-        return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION])
 
-
-class CanManageGastosObra(BasePermission):
-    """
-    Lectura (GET): Admin General, Administración, Supervisor, Técnico (sus rendiciones) y Consulta.
-    Registro (POST): Admin General, Administración, Supervisor y Técnico (en estado PENDIENTE).
-    """
+class CanManageGastosObra(PermisoPorAccion):
     message = "No tiene permisos para consultar o rendir gastos de obra."
-
-    def has_permission(self, request: Request, view: View) -> bool:
-        if request.method in SAFE_METHODS:
-            return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.SUPERVISOR, Rol.TECNICO, ROL_CONSULTA])
-        return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.SUPERVISOR, Rol.TECNICO])
+    lectura = 'gastos.ver'
+    escritura = 'gastos.registrar'
 
 
-class CanManageObras(BasePermission):
-    """
-    Lectura (GET): Admin General, Administración, Supervisor, Técnico y Consulta.
-    Escritura (POST, PUT, PATCH): Admin General, Administración y Supervisor.
-    """
+class CanManageObras(PermisoPorAccion):
     message = "No tiene permisos para modificar o gestionar obras."
-
-    def has_permission(self, request: Request, view: View) -> bool:
-        if request.method in SAFE_METHODS:
-            return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.SUPERVISOR, Rol.TECNICO, ROL_CONSULTA])
-        return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.SUPERVISOR])
+    lectura = 'obras.ver'
+    escritura = 'obras.editar'
 
 
-class CanManageTerreno(BasePermission):
-    """
-    Lectura (GET): Admin General, Administración, Supervisor, Técnico y Consulta.
-    Escritura (POST): Admin General, Administración, Supervisor y Técnico.
-    """
+class CanManageTerreno(PermisoPorAccion):
     message = "No tiene permisos para gestionar operaciones en terreno."
-
-    def has_permission(self, request: Request, view: View) -> bool:
-        if request.method in SAFE_METHODS:
-            return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.SUPERVISOR, Rol.TECNICO, ROL_CONSULTA])
-        return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.SUPERVISOR, Rol.TECNICO])
+    lectura = 'terreno.ver'
+    escritura = 'terreno.registrar'
 
 
-class CanManageSolicitudes(BasePermission):
-    """
-    Acceso interno a la bandeja de Solicitudes de Servicio (GET y PATCH).
-    Exclusivo Administrador General, Administración y Supervisor de Obras.
-    Bloquea acceso anónimo, Técnicos, Bodega y Consulta para proteger datos de contacto.
-    """
+class CanManageSolicitudes(PermisoPorAccion):
     message = "No tiene permisos para consultar o gestionar solicitudes de servicio."
-
-    def has_permission(self, request: Request, view: View) -> bool:
-        return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.SUPERVISOR])
+    lectura = 'solicitudes.gestionar'
+    escritura = 'solicitudes.gestionar'

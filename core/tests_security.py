@@ -72,6 +72,19 @@ MATRIZ = [
     ('reportes:rentabilidad_obras', {}, {'get': REPORTES}),
     ('reportes:alertas_stock', {}, {'get': REPORTES}),
     ('reportes:exportar_cardex_excel', {}, {'get': REPORTES}),
+    ('core:logout', {}, {'post': TODOS}),
+    ('core:auditoria_list', {}, {'get': (ADMIN, ADM)}),
+    ('core:permisos_rol', {}, {'get': (ADMIN,), 'patch': (ADMIN,)}),
+    ('core:mis_permisos', {}, {'get': TODOS}),
+    ('logistica:merma_list_create', {}, {'get': REPORTES, 'post': (ADMIN, BOD)}),
+    ('logistica:merma_evidencia_upload', {}, {'post': (ADMIN, BOD)}),
+    ('logistica:merma_resolver', {'pk': N}, {'post': (ADMIN, SUP)}),
+    ('logistica:cambio_create', {}, {'post': (ADMIN, BOD)}),
+    ('logistica:conteo_list_create', {}, {'get': REPORTES, 'post': (ADMIN, BOD)}),
+    ('obras:presupuesto_terreno_list_create', {'obra_id': N}, {'get': TERRENO_LEE, 'post': TERRENO_ESCRIBE}),
+    ('obras:presupuesto_terreno_update', {'pk': N}, {'patch': COTIZA_ESCRIBE}),
+    ('reportes:cuentas_filtradas', {}, {'get': (ADMIN, ADM, CON)}),
+    ('reportes:exportar_conteos', {}, {'get': REPORTES}),
 ]
 # Rutas anónimas por diseño y PDF (se prueban aparte).
 EXENTAS = {

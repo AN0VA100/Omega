@@ -103,6 +103,9 @@ class DetalleCompra(models.Model):
     descuento_2 = models.DecimalField(max_digits=5, decimal_places=4, default=0)
     descuento_3 = models.DecimalField(max_digits=5, decimal_places=4, default=0)
 
+    actualizar_precio_lista = models.BooleanField(default=False)
+    margen_porcentaje = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)
+
     class Meta:
         db_table = 'compras_detalle'
 

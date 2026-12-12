@@ -133,6 +133,16 @@ PASSWORD_HASHERS = [
 ]
 
 
+# Bloqueo de acceso contra fuerza bruta (por usuario y por IP).
+LOGIN_MAX_INTENTOS = int(os.environ.get('LOGIN_MAX_INTENTOS', '5'))
+LOGIN_VENTANA_MINUTOS = int(os.environ.get('LOGIN_VENTANA_MINUTOS', '15'))
+
+if os.environ.get('RENDER'):
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SECURE_HSTS_SECONDS = 31536000
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+
 ROOT_URLCONF = 'Omega.urls'
 
 TEMPLATES = [
@@ -202,13 +212,8 @@ STATIC_URL = 'static/'
 
 
 # Email
-# https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
-
-MAILERS = {
-    'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
-    },
-}
+# Las alertas de stock y vencimientos se muestran dentro de la aplicación: no hay envío SMTP.
+MAILERS = {'default': {'BACKEND': 'django.core.mail.backends.console.EmailBackend'}}
 
 CORS_ALLOW_ALL_ORIGINS = False
 

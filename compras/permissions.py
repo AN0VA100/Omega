@@ -1,37 +1,16 @@
 """
 Permisos específicos para el módulo de Compras.
 """
-from rest_framework.permissions import SAFE_METHODS, BasePermission
-from rest_framework.request import Request
-from rest_framework.views import View
-
-from core.models import Rol
-from core.permissions import _tiene_rol
-
-ROL_CONSULTA = getattr(Rol, 'CONSULTA', 'Consulta')
+from core.permissions import PermisoPorAccion
 
 
-class CanAccessCompras(BasePermission):
-    """
-    Lectura (GET): Administrador General, Administración, Bodega y Consulta.
-    Escritura (POST, PUT, PATCH, DELETE): Administrador General, Administración y Bodega.
-    """
+class CanAccessCompras(PermisoPorAccion):
     message = "No tiene permisos para acceder al módulo de compras."
-
-    def has_permission(self, request: Request, view: View) -> bool:
-        if request.method in SAFE_METHODS:
-            return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.BODEGA, ROL_CONSULTA])
-        return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.BODEGA])
+    lectura = 'compras.ver'
+    escritura = 'compras.registrar'
 
 
-class CanManagePagosCompra(BasePermission):
-    """
-    Consulta de pagos (GET): Administrador General, Administración, Bodega y Consulta.
-    Registro y anulación de pagos (POST): Exclusivo Administrador General y Administración.
-    """
+class CanManagePagosCompra(PermisoPorAccion):
     message = "No tiene permisos para registrar o anular pagos de compras."
-
-    def has_permission(self, request: Request, view: View) -> bool:
-        if request.method in SAFE_METHODS:
-            return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.BODEGA, ROL_CONSULTA])
-        return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION])
+    lectura = 'pagos_compra.ver'
+    escritura = 'pagos_compra.registrar'

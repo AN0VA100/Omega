@@ -12,8 +12,7 @@ from django.core.files.storage import default_storage
 from core.security import SafeFormParser, SafeMultiPartParser
 
 from django.db import IntegrityError, transaction
-from django.db.models import DecimalField, F, Q, Sum, Value
-from django.db.models.functions import Coalesce
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
 from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
@@ -23,6 +22,7 @@ from rest_framework.throttling import SimpleRateThrottle
 
 from core.models import LogAuditoria, Rol
 from logistica.models import Cardex
+from logistica.services import saldo_movimiento
 from .models import (
     ClienteMandante,
     ContactoCliente,
@@ -35,6 +35,7 @@ from .models import (
     PagoObra,
     Presupuesto,
     SolicitudServicio,
+    SolicitudPresupuestoTerreno,
 )
 from .permissions import (
     CanAccessCotizacionesObra,
@@ -67,6 +68,8 @@ from .serializers import (
     ValidarGastoObraSerializer,
     EvidenciaHojaServicioUploadSerializer,
     ComprobanteGastoUploadSerializer,
+    SolicitudPresupuestoTerrenoSerializer,
+    SeguimientoPresupuestoTerrenoSerializer,
 )
 from .services import (
     actualizar_seguimiento_solicitud,
@@ -397,15 +400,10 @@ class ObraDetailAPIView(generics.RetrieveUpdateAPIView):
             if not instance.horas_trabajadas.exists():
                 errores.append("La obra no tiene registro de horas trabajadas imputadas.")
 
-            # Un egreso reversado por completo no cuenta como consumo de la obra.
-            tiene_egresos = Cardex.objects.filter(
+            # Un egreso reversado o devuelto por completo no cuenta como consumo de la obra.
+            tiene_egresos = any(saldo_movimiento(e) > 0 for e in Cardex.objects.filter(
                 id_obra=instance.id, tipo_movimiento=Cardex.TIPO_EGRESO,
-            ).annotate(
-                reversado=Coalesce(
-                    Sum('reversas__cantidad', filter=Q(reversas__tipo_movimiento=Cardex.TIPO_REVERSA)),
-                    Value(0), output_field=DecimalField(max_digits=10, decimal_places=2),
-                ),
-            ).filter(cantidad__gt=F('reversado')).exists()
+            ))
             if not tiene_egresos:
                 errores.append("La obra carece de egresos de materiales registrados en el Cardex de Bodega.")
 
@@ -537,6 +535,11 @@ class HojaServicioListCreateAPIView(generics.ListCreateAPIView):
 
     def get_queryset(self):
         queryset = super().get_queryset()
+        id_cliente = self.request.query_params.get('id_cliente')
+        if id_cliente is not None:
+            if not (id_cliente.isascii() and id_cliente.isdigit() and len(id_cliente) < 10):
+                raise ValidationError({"id_cliente": "El parámetro id_cliente debe ser un entero positivo."})
+            queryset = queryset.filter(id_obra__id_cliente=int(id_cliente))
         if es_tecnico(self.request.user):
             return queryset.filter(id_obra__id_tecnico=self.request.user)
         return queryset
@@ -814,3 +817,49 @@ class GastoComprobanteUploadView(generics.CreateAPIView):
             request, serializer.validated_data['archivo'], 'omega/comprobantes', 'comprobantes_gastos',
         )
         return Response({'url': url}, status=status.HTTP_201_CREATED)
+
+
+class SolicitudPresupuestoTerrenoListCreateView(generics.ListCreateAPIView):
+    serializer_class = SolicitudPresupuestoTerrenoSerializer
+    permission_classes = [CanManageTerreno]
+
+    def _obra(self):
+        obras = Obra.objects.all()
+        if es_tecnico(self.request.user):
+            obras = obras.filter(id_tecnico=self.request.user)
+        return get_object_or_404(obras, pk=self.kwargs['obra_id'])
+
+    def get_queryset(self):
+        return SolicitudPresupuestoTerreno.objects.filter(id_obra=self._obra())
+
+    def create(self, request, *args, **kwargs):
+        obra = self._obra()
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        client_uuid = serializer.validated_data.get('client_uuid')
+        if client_uuid:
+            existente = SolicitudPresupuestoTerreno.objects.filter(client_uuid=client_uuid).first()
+            if existente:
+                if existente.id_obra_id != obra.pk:
+                    raise PermissionDenied("Esa solicitud pertenece a otra obra.")
+                return Response(self.get_serializer(existente).data)
+        with transaction.atomic():
+            solicitud = serializer.save(id_obra=obra, solicitado_por=request.user)
+            _auditar(request.user, 'obras_solicitud_presupuesto_terreno', LogAuditoria.OP_INSERT,
+                     nuevo={'id_solicitud': solicitud.id, 'id_obra': obra.id})
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+
+class SolicitudPresupuestoTerrenoUpdateView(generics.UpdateAPIView):
+    queryset = SolicitudPresupuestoTerreno.objects.all()
+    serializer_class = SeguimientoPresupuestoTerrenoSerializer
+    permission_classes = [CanManageSolicitudes]
+    http_method_names = ['patch', 'options']
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        anterior = serializer.instance.estado
+        solicitud = serializer.save()
+        _auditar(self.request.user, 'obras_solicitud_presupuesto_terreno', LogAuditoria.OP_UPDATE,
+                 anterior={'id_solicitud': solicitud.id, 'estado': anterior},
+                 nuevo={'id_solicitud': solicitud.id, 'estado': solicitud.estado})

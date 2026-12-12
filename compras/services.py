@@ -12,7 +12,13 @@ from core.models import LogAuditoria
 from .models import DocumentoCompra, PagoCompra
 
 
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
+
+
+def calcular_precio_lista(costo_neto: int, margen_porcentaje: Decimal) -> int:
+    """Precio de lista CLP = costo neto unitario más margen, con redondeo comercial."""
+    precio = Decimal(costo_neto) * (Decimal('100') + Decimal(margen_porcentaje)) / Decimal('100')
+    return int(precio.quantize(Decimal('1'), rounding=ROUND_HALF_UP))
 
 
 def calcular_costo_neto_cascada(costo_base: int,descuento_1: Decimal = Decimal('0.0000'),descuento_2: Decimal = Decimal('0.0000'),descuento_3: Decimal = Decimal('0.0000')) -> int:

@@ -116,6 +116,9 @@ class DocumentoCompraListCreateAPIView(generics.ListCreateAPIView):
                 tipo_mov = Cardex.TIPO_INGRESO
                 articulo.ultimo_costo = detalle.costo_neto_final
 
+            precio_anterior = articulo.precio_lista_vigente
+            articulo.precio_lista_vigente = documento.precios_lista.get(articulo.pk, precio_anterior)
+
             articulo.save()
 
             movimiento = Cardex.objects.create(
@@ -130,8 +133,9 @@ class DocumentoCompraListCreateAPIView(generics.ListCreateAPIView):
                 usuario=usuario,
                 tabla_afectada='compras_documento_cardex',
                 tipo_operacion=LogAuditoria.OP_INSERT,
-                valor_anterior=None,
+                valor_anterior={'precio_lista_vigente': precio_anterior},
                 valor_nuevo={
+                    'precio_lista_vigente': articulo.precio_lista_vigente,
                     'id_documento': documento.id,
                     'id_movimiento_cardex': movimiento.id,
                     'id_articulo': articulo.id,

@@ -228,7 +228,7 @@ class CoreTests(APITestCase):
 
         response = self.client.post(self.usuarios_url, {
             'username': 'nuevo_user',
-            'password': 'password123',
+            'password': 'Clave-Nueva-2026',
             'rut': '66666666-6',
             'rol': self.rol_tecnico.id_rol,
             'estado_activo': True,

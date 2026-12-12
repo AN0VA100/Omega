@@ -12,6 +12,8 @@ class RentabilidadObraSerializer(serializers.ModelSerializer):
     costo_materiales = serializers.IntegerField(read_only=True)
     costo_horas = serializers.IntegerField(read_only=True)
     margen_neto = serializers.IntegerField(read_only=True)
+    ingreso_neto = serializers.IntegerField(read_only=True)
+    costo_gastos = serializers.IntegerField(read_only=True)
 
     class Meta:
         model = Obra
@@ -23,6 +25,8 @@ class RentabilidadObraSerializer(serializers.ModelSerializer):
             'monto_presupuesto', 
             'costo_materiales', 
             'costo_horas', 
+            'ingreso_neto',
+            'costo_gastos',
             'margen_neto'
         ]
 

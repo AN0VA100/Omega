@@ -5,8 +5,10 @@ import re
 from decimal import Decimal
 from django.utils import timezone
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
+from core.models import Rol
 from .models import Proveedor, ContactoProveedor, DocumentoCompra, DetalleCompra, PagoCompra
-from .services import calcular_costo_neto_cascada, obtener_resumen_cuenta_documento
+from .services import calcular_costo_neto_cascada, calcular_precio_lista, obtener_resumen_cuenta_documento
 
 
 def validar_rut_chileno(value: str) -> str:
@@ -39,9 +41,17 @@ class ProveedorSerializer(serializers.ModelSerializer):
 
 
 class DetalleCompraSerializer(serializers.ModelSerializer):
+    # Único camino para que Bodega cambie el precio de lista: con documento de compra.
+    precio_lista_nuevo = serializers.IntegerField(
+        write_only=True, required=False, min_value=0, max_value=2_147_483_647)
+
+    margen_porcentaje = serializers.DecimalField(
+        max_digits=6, decimal_places=2, min_value=Decimal('0'), required=False, allow_null=True)
+
     class Meta:
         model = DetalleCompra
-        fields = ['id', 'id_articulo', 'cantidad', 'costo_base', 'descuento_1', 'descuento_2', 'descuento_3', 'costo_neto_final']
+        fields = ['id', 'id_articulo', 'cantidad', 'costo_base', 'descuento_1', 'descuento_2', 'descuento_3', 'costo_neto_final', 'precio_lista_nuevo',
+                  'actualizar_precio_lista', 'margen_porcentaje']
         read_only_fields = ['id', 'costo_neto_final']
 
     def validate_cantidad(self, value: Decimal) -> Decimal:
@@ -160,7 +170,33 @@ class DocumentoCompraSerializer(serializers.ModelSerializer):
         detalles_data = validated_data.pop('detalles')
         subtotal = 0
 
+        precios = {}
+        es_nota_credito = validated_data.get('tipo_documento') == DocumentoCompra.TIPO_NOTA_CREDITO
+        request = self.context.get('request')
+        usuario = getattr(request, 'user', None)
+        es_bodega = bool(usuario and not usuario.is_superuser and usuario.rol
+                         and usuario.rol.nombre_rol == Rol.BODEGA)
         for detalle in detalles_data:
+            precio = detalle.pop('precio_lista_nuevo', None)
+            margen = detalle.get('margen_porcentaje')
+            automatico = detalle.get('actualizar_precio_lista', False)
+            if es_bodega and (automatico or margen is not None):
+                raise PermissionDenied("Bodega no puede recalcular el precio de lista con margen.")
+            if automatico:
+                if es_nota_credito:
+                    raise serializers.ValidationError({"detalles": "Una Nota de Crédito no cambia precios de lista."})
+                if precio is not None:
+                    raise serializers.ValidationError(
+                        {"detalles": "Use precio manual o cálculo por margen, no ambos."})
+                if margen is None:
+                    margen = detalle['id_articulo'].margen_porcentaje
+                detalle['margen_porcentaje'] = margen
+            else:
+                detalle.pop('margen_porcentaje', None)
+            if precio is not None:
+                if es_nota_credito:
+                    raise serializers.ValidationError({"detalles": "Una Nota de Crédito no cambia precios de lista."})
+                precios[detalle['id_articulo'].pk] = precio
             costo_neto_final = calcular_costo_neto_cascada(
                 costo_base=detalle.get('costo_base', 0),
                 descuento_1=detalle.get('descuento_1', Decimal('0.0000')),
@@ -170,6 +206,11 @@ class DocumentoCompraSerializer(serializers.ModelSerializer):
             cantidad = detalle.get('cantidad', Decimal('0.00'))
 
             detalle['costo_neto_final'] = costo_neto_final
+            if automatico:
+                nuevo_precio = calcular_precio_lista(costo_neto_final, margen)
+                if nuevo_precio > 2_147_483_647:
+                    raise serializers.ValidationError({"detalles": "El precio calculado excede el máximo permitido."})
+                precios[detalle['id_articulo'].pk] = nuevo_precio
             subtotal += int(round(Decimal(costo_neto_final) * cantidad))
 
         descuentos_generales = validated_data.get('descuentos_generales', 0)
@@ -190,4 +231,5 @@ class DocumentoCompraSerializer(serializers.ModelSerializer):
         for detalle_data in detalles_data:
             DetalleCompra.objects.create(id_documento=documento, **detalle_data)
 
+        documento.precios_lista = precios
         return documento

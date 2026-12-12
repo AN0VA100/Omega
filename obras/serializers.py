@@ -9,6 +9,7 @@ from decimal import Decimal
 from rest_framework import serializers
 from core.models import Rol
 from core.security import es_url_publica
+from .firmas import generar_url_firmada
 from .models import (
     ClienteMandante,
     ContactoCliente,
@@ -20,6 +21,7 @@ from .models import (
     HojaServicio,
     HorasTrabajadas,
     SolicitudServicio,
+    SolicitudPresupuestoTerreno,
 )
 from .services import (
     calcular_subtotal_detalle,
@@ -260,6 +262,11 @@ class GastoObraSerializer(serializers.ModelSerializer):
     def get_aprobado_por_nombre(self, obj: GastoObra) -> str | None:
         return _obtener_nombre_usuario(obj.aprobado_por)
 
+    def to_representation(self, instance):
+        datos = super().to_representation(instance)
+        datos['ruta_comprobante'] = generar_url_firmada(datos.get('ruta_comprobante'))
+        return datos
+
     def validate_monto(self, value: int) -> int:
         if value <= 0:
             raise serializers.ValidationError("El monto del gasto debe ser mayor a $0 CLP.")
@@ -319,11 +326,33 @@ class HojaServicioSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = HojaServicio
-        fields = ['id', 'client_uuid', 'id_obra', 'fecha_servicio', 'ruta_fotografia', 'firma_canvas_base64', 'estado_firma']
+        fields = ['id', 'client_uuid', 'id_obra', 'fecha_servicio', 'ruta_fotografia', 'firma_canvas_base64', 'estado_firma',
+                  'observaciones', 'checklist']
         read_only_fields = ['id', 'fecha_servicio']
 
     MAX_FIRMA_CHARS = 2_000_000
     PREFIJO_FIRMA = 'data:image/png;base64,'
+
+    def to_representation(self, instance):
+        datos = super().to_representation(instance)
+        datos['ruta_fotografia'] = generar_url_firmada(datos.get('ruta_fotografia'))
+        return datos
+
+    def validate_checklist(self, value):
+        valido = isinstance(value, list) and len(value) <= 50 and all(
+            isinstance(i, dict) and set(i) == {'tarea', 'realizado'}
+            and isinstance(i['tarea'], str) and 0 < len(i['tarea'].strip()) <= 200
+            and isinstance(i['realizado'], bool)
+            for i in value
+        )
+        if not valido:
+            raise serializers.ValidationError('Use una lista de hasta 50 elementos {"tarea": texto, "realizado": true|false}.')
+        return value
+
+    def validate_observaciones(self, value: str) -> str:
+        if len(value) > 2000:
+            raise serializers.ValidationError("Máximo 2000 caracteres.")
+        return value.strip()
 
     def validate_firma_canvas_base64(self, value: str | None) -> str | None:
         if not value:
@@ -569,3 +598,22 @@ class SolicitudServicioSerializer(serializers.ModelSerializer):
                 for campo in sorted(campos_no_permitidos)
             })
         return attrs
+
+
+class SolicitudPresupuestoTerrenoSerializer(serializers.ModelSerializer):
+    client_uuid = serializers.UUIDField(required=False, allow_null=True)
+    descripcion = serializers.CharField(min_length=15, max_length=2000)
+
+    class Meta:
+        model = SolicitudPresupuestoTerreno
+        fields = ['id', 'client_uuid', 'id_obra', 'solicitado_por', 'descripcion', 'estado', 'fecha_creacion']
+        read_only_fields = ['id', 'id_obra', 'solicitado_por', 'estado', 'fecha_creacion']
+
+
+class SeguimientoPresupuestoTerrenoSerializer(serializers.ModelSerializer):
+    estado = serializers.ChoiceField(choices=SolicitudPresupuestoTerreno.ESTADO_CHOICES, required=True)
+
+    class Meta:
+        model = SolicitudPresupuestoTerreno
+        fields = ['id', 'estado']
+        read_only_fields = ['id']

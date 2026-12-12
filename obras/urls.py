@@ -29,6 +29,8 @@ from .views import (
     SolicitudServicioDetailUpdateView,
     HojaServicioEvidenciaUploadView,
     GastoComprobanteUploadView,
+    SolicitudPresupuestoTerrenoListCreateView,
+    SolicitudPresupuestoTerrenoUpdateView,
 )
 
 app_name = 'obras'
@@ -48,6 +50,8 @@ urlpatterns = [
     path('<int:obra_id>/gastos/', GastoObraListCreateView.as_view(), name='obra_gastos_list_create'),
     path('gastos/comprobante/', GastoComprobanteUploadView.as_view(), name='gasto_comprobante_upload'),
     path('gastos/<int:gasto_id>/validar/', GastoObraValidarView.as_view(), name='gasto_obra_validar'),
+    path('<int:obra_id>/solicitudes-presupuesto/', SolicitudPresupuestoTerrenoListCreateView.as_view(), name='presupuesto_terreno_list_create'),
+    path('solicitudes-presupuesto/<int:pk>/', SolicitudPresupuestoTerrenoUpdateView.as_view(), name='presupuesto_terreno_update'),
     path('<int:obra_id>/pagos/', PagoObraListCreateView.as_view(), name='obra_pagos_list_create'),
     path('pagos/<int:pago_id>/anular/', PagoObraAnularView.as_view(), name='pago_obra_anular'),
     path('alertas-financieras/', AlertasFinancierasGlobalesView.as_view(), name='alertas_financieras_globales'),

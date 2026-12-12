@@ -30,6 +30,10 @@ from rest_framework import generics
 from rest_framework.response import Response
 
 from .permissions import CanViewDashboard
+from obras.permissions import CanViewAlertasFinancieras
+from obras.services import obtener_alertas_financieras_globales
+from obras.models import GastoObra, CuentaObra
+from logistica.models import ConteoInventario
 from .serializers import RentabilidadObraSerializer, AlertaStockSerializer
 
 from obras.models import Obra, HorasTrabajadas, Presupuesto, HojaServicio
@@ -286,12 +290,19 @@ class DashboardKPIsAPIView(generics.GenericAPIView):
             id_presupuesto__estado=Presupuesto.ESTADO_APROBADO
         ).aggregate(total=Coalesce(Sum('id_presupuesto__monto_total'), 0))['total']
 
-        return Response({
+        datos = {
             "obras_por_estado": estado_obras,
             "alertas_stock_critico": alertas_count,
             "compras_del_mes": total_compras_mes,
-            "presupuestos_aprobados_mes": int(presupuestos_aprobados)
-        })
+            "presupuestos_aprobados_mes": int(presupuestos_aprobados),
+            "presupuestos_pendientes": Presupuesto.objects.filter(estado=Presupuesto.ESTADO_PENDIENTE).count(),
+        }
+        # Los saldos solo para quienes ya pueden ver las alertas financieras.
+        if CanViewAlertasFinancieras().has_permission(request, self):
+            resumen = obtener_alertas_financieras_globales()['resumen_global']
+            datos["cuentas_por_cobrar"] = resumen['total_cuentas_por_cobrar_pendientes']
+            datos["cuentas_por_pagar"] = resumen['total_cuentas_por_pagar_pendientes']
+        return Response(datos)
 
 
 class RentabilidadObrasListAPIView(generics.ListAPIView):
@@ -335,9 +346,15 @@ class RentabilidadObrasListAPIView(generics.ListAPIView):
                 id_movimiento_original__tipo_movimiento=tipo_original,
             )
 
+        gastos_sq = GastoObra.objects.filter(
+            obra=OuterRef('pk'), estado_aprobacion=GastoObra.ESTADO_APROBADO,
+        ).values('obra').annotate(total=Sum('monto')).values('total')
+
         # Inyectar subqueries y calcular margen en tiempo real
         queryset = Obra.objects.annotate(
             monto_presupuesto=Coalesce(F('id_presupuesto__monto_total'), 0),
+            ingreso_neto=Coalesce(F('id_presupuesto__precio_venta_neto'), 0),
+            costo_gastos=Coalesce(Subquery(gastos_sq, output_field=IntegerField()), 0),
             costo_horas=Coalesce(Subquery(horas_sq, output_field=IntegerField()), 0),
             costo_egresos=Coalesce(Subquery(egresos_sq, output_field=IntegerField()), 0),
             devoluciones=total_materiales('id_obra', tipo_movimiento=Cardex.TIPO_DEVOLUCION),
@@ -350,7 +367,7 @@ class RentabilidadObrasListAPIView(generics.ListAPIView):
             )
         ).annotate(
             margen_neto=ExpressionWrapper(
-                F('monto_presupuesto') - F('costo_materiales') - F('costo_horas'),
+                F('ingreso_neto') - F('costo_materiales') - F('costo_horas') - F('costo_gastos'),
                 output_field=IntegerField()
             )
         ).order_by('-fecha_creacion')
@@ -375,3 +392,72 @@ class AlertasStockListAPIView(generics.ListAPIView):
                 output_field=DecimalField(max_digits=10, decimal_places=2)
             )
         ).order_by('-deficit')
+
+
+class ExportarConteosAPIView(generics.GenericAPIView):
+    """Exporta la cuadratura de inventario en ?formato=excel (por defecto) o pdf."""
+    permission_classes = [CanViewDashboard]
+
+    def get(self, request, *args, **kwargs):
+        formato = request.query_params.get('formato', 'excel')
+        if formato not in ('excel', 'pdf'):
+            raise ValidationError({"formato": "Use excel o pdf."})
+        filas = [["Fecha", "Código", "Artículo", "Sistema", "Físico", "Diferencia", "Valor (CLP)", "Usuario"]]
+        for c in ConteoInventario.objects.select_related('id_articulo', 'usuario'):
+            filas.append([
+                c.fecha.strftime('%Y-%m-%d %H:%M'), c.id_articulo.codigo_interno, c.id_articulo.nombre,
+                float(c.stock_sistema), float(c.stock_fisico), float(c.diferencia), c.valor_diferencia,
+                c.usuario.username,
+            ])
+        buffer = BytesIO()
+        if formato == 'excel':
+            wb = openpyxl.Workbook()
+            for fila in filas:
+                wb.active.append([_celda(v) for v in fila])
+            wb.save(buffer)
+            tipo, nombre = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'Cuadratura.xlsx'
+        else:
+            tabla = Table([[str(v) for v in fila] for fila in filas], repeatRows=1)
+            tabla.setStyle(TableStyle([('GRID', (0, 0), (-1, -1), 0.5, colors.black), ('FONTSIZE', (0, 0), (-1, -1), 7)]))
+            SimpleDocTemplate(buffer, pagesize=letter, leftMargin=20, rightMargin=20).build([tabla])
+            tipo, nombre = 'application/pdf', 'Cuadratura.pdf'
+        LogAuditoria.objects.create(
+            usuario=request.user, tabla_afectada='logistica_conteo', tipo_operacion=LogAuditoria.OP_INSERT,
+            valor_nuevo={'accion': f'Exportación {formato}', 'registros_exportados': len(filas) - 1},
+        )
+        response = HttpResponse(buffer.getvalue(), content_type=tipo)
+        response['Content-Disposition'] = f'attachment; filename="{nombre}"'
+        return response
+
+
+class CuentasFiltradasAPIView(generics.GenericAPIView):
+    """Clientes (?tipo=cobrar) o proveedores (?tipo=pagar) filtrados por ?estado=pendiente|pagada."""
+    permission_classes = [CanViewAlertasFinancieras]
+
+    def get(self, request, *args, **kwargs):
+        tipo = request.query_params.get('tipo', 'cobrar')
+        estado = request.query_params.get('estado', 'pendiente')
+        if tipo not in ('cobrar', 'pagar'):
+            raise ValidationError({"tipo": "Use cobrar o pagar."})
+        if estado not in ('pendiente', 'pagada'):
+            raise ValidationError({"estado": "Use pendiente o pagada."})
+        pagadas = estado == 'pagada'
+        if tipo == 'cobrar':
+            qs = CuentaObra.objects.select_related('obra__id_cliente').order_by('fecha_vencimiento', 'id')
+            qs = qs.filter(estado=CuentaObra.ESTADO_PAGADA) if pagadas else qs.exclude(estado=CuentaObra.ESTADO_PAGADA)
+            filas = [{
+                'id': c.id, 'obra_id': c.obra_id, 'contraparte': c.obra.id_cliente.razon_social,
+                'rut': c.obra.id_cliente.rut, 'monto': c.monto_total, 'estado': c.estado,
+                'fecha_vencimiento': c.fecha_vencimiento,
+            } for c in qs]
+        else:
+            qs = (DocumentoCompra.objects.select_related('id_proveedor')
+                  .exclude(tipo_documento=DocumentoCompra.TIPO_NOTA_CREDITO).order_by('fecha_vencimiento', 'id'))
+            condicion = {'estado_pago': DocumentoCompra.ESTADO_PAGADA}
+            qs = qs.filter(**condicion) if pagadas else qs.exclude(**condicion)
+            filas = [{
+                'id': d.id, 'folio': d.folio, 'contraparte': d.id_proveedor.razon_social,
+                'rut': d.id_proveedor.rut, 'monto': d.total_final, 'estado': d.estado_pago,
+                'fecha_vencimiento': d.fecha_vencimiento,
+            } for d in qs]
+        return Response(filas)

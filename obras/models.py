@@ -253,6 +253,8 @@ class HojaServicio(models.Model):
     ruta_fotografia = models.URLField(max_length=500, blank=True, null=True)
     firma_canvas_base64 = models.TextField(blank=True, null=True)
     estado_firma = models.BooleanField(default=False)
+    observaciones = models.TextField(blank=True, default='')
+    checklist = models.JSONField(blank=True, default=list)
 
     class Meta:
         db_table = 'obras_hoja_servicio'
@@ -345,3 +347,26 @@ class SolicitudServicio(models.Model):
 
     def __str__(self):
         return f"Solicitud #{self.id} - {self.nombre} ({self.estado})"
+
+
+class SolicitudPresupuestoTerreno(models.Model):
+    """Trabajo adicional detectado en faena; no contiene precios."""
+    ESTADO_PENDIENTE = 'PENDIENTE'
+    ESTADO_ATENDIDA = 'ATENDIDA'
+    ESTADO_DESCARTADA = 'DESCARTADA'
+    ESTADO_CHOICES = [
+        (ESTADO_PENDIENTE, 'Pendiente'),
+        (ESTADO_ATENDIDA, 'Atendida'),
+        (ESTADO_DESCARTADA, 'Descartada'),
+    ]
+
+    client_uuid = models.UUIDField(unique=True, null=True, blank=True)
+    id_obra = models.ForeignKey(Obra, on_delete=models.PROTECT, related_name='solicitudes_presupuesto')
+    solicitado_por = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='solicitudes_presupuesto')
+    descripcion = models.CharField(max_length=2000)
+    estado = models.CharField(max_length=15, choices=ESTADO_CHOICES, default=ESTADO_PENDIENTE)
+    fecha_creacion = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'obras_solicitud_presupuesto_terreno'
+        ordering = ['-id']

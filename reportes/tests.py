@@ -50,7 +50,9 @@ class ReportesTransactionTests(TransactionTestCase):
         self.presupuesto = Presupuesto.objects.create(
             id_cliente=self.cliente,
             estado=Presupuesto.ESTADO_APROBADO,
-            monto_total=500000,
+            precio_venta_neto=500000,
+            iva_estimado=95000,
+            monto_total=595000,
         )
 
         self.obra_tec1 = Obra.objects.create(
@@ -200,7 +202,7 @@ class ReportesTransactionTests(TransactionTestCase):
         self.assertEqual(res_kpis.data['obras_por_estado'].get(Obra.ESTADO_PROCESO), 1)
         self.assertEqual(res_kpis.data['alertas_stock_critico'], 2)
         self.assertEqual(res_kpis.data['compras_del_mes'], 100000)
-        self.assertEqual(res_kpis.data['presupuestos_aprobados_mes'], 1000000)
+        self.assertEqual(res_kpis.data['presupuestos_aprobados_mes'], 1190000)
 
         # 2. Rentabilidad de Obras
         res_rentabilidad = self.client.get(self.url_rentabilidad)
@@ -212,10 +214,10 @@ class ReportesTransactionTests(TransactionTestCase):
         )
         obra_rent = next((o for o in obras_data if o['id'] == self.obra_tec1.id), None)
         self.assertIsNotNone(obra_rent)
-        self.assertEqual(obra_rent['monto_presupuesto'], 500000)
+        self.assertEqual(obra_rent['monto_presupuesto'], 595000)
         self.assertEqual(obra_rent['costo_materiales'], 10000)  # (3*5000) - (1*5000)
         self.assertEqual(obra_rent['costo_horas'], 30000)       # 3 * 10000
-        self.assertEqual(obra_rent['margen_neto'], 460000)      # 500000 - 10000 - 30000
+        self.assertEqual(obra_rent['margen_neto'], 460000)      # neto sin IVA: 500000 - 10000 - 30000
 
         # 3. Alertas de Stock ordenadas por déficit descendente
         res_alertas = self.client.get(self.url_alertas)
