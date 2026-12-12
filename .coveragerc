@@ -1,0 +1,4 @@
+[run]
+branch = True
+source = core,logistica,compras,obras,reportes,Omega
+omit = */migrations/*,*/test*.py,core/factories.py,Omega/asgi.py,Omega/wsgi.py

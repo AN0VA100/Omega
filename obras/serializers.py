@@ -8,6 +8,7 @@ import os
 from decimal import Decimal
 from rest_framework import serializers
 from core.models import Rol
+from core.security import es_url_publica
 from .models import (
     ClienteMandante,
     ContactoCliente,
@@ -64,6 +65,10 @@ class EvidenciaHojaServicioUploadSerializer(serializers.Serializer):
         _, ext = os.path.splitext(archivo.name.lower())
         if ext not in self.EXTENSIONES_PERMITIDAS:
             raise serializers.ValidationError("Formato no permitido. Use JPG, PNG o WebP.")
+
+        formato_esperado = {'.jpg': 'JPEG', '.jpeg': 'JPEG', '.png': 'PNG', '.webp': 'WEBP'}[ext]
+        if archivo.image.format != formato_esperado:
+            raise serializers.ValidationError("El contenido del archivo no corresponde a su extensión.")
 
         return archivo
 
@@ -261,8 +266,17 @@ class GastoObraSerializer(serializers.ModelSerializer):
         return value
 
     def validate_ruta_comprobante(self, value: str | None) -> str | None:
-        if value and (re.search(r'[\x00-\x1f\x7f]', value) or re.match(r'\s*(javascript|data|vbscript):', value, re.I)):
-            raise serializers.ValidationError("La ruta del comprobante no es válida.")
+        if not value:
+            return value
+        error = serializers.ValidationError("La ruta del comprobante no es válida.")
+        if re.search(r'[\x00-\x1f\x7f]', value) or re.match(r'\s*(javascript|data|vbscript|file|ftp):', value, re.I):
+            raise error
+        if re.match(r'\s*[a-z][a-z0-9+.-]*:(?=\S)', value, re.I):
+            request = self.context.get('request')
+            if not es_url_publica(value, request.get_host() if request else None):
+                raise error
+        elif value.startswith(('//', '\\')) or '..' in re.split(r'[/\\]', value):
+            raise error
         return value
 
 
@@ -324,6 +338,14 @@ class HojaServicioSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("La firma no es un Base64 válido.")
         if not contenido:
             raise serializers.ValidationError("La firma está vacía.")
+        if not contenido.startswith(b'\x89PNG\r\n\x1a\n'):
+            raise serializers.ValidationError("La firma debe ser una imagen PNG en Base64.")
+        return value
+
+    def validate_ruta_fotografia(self, value: str | None) -> str | None:
+        request = self.context.get('request')
+        if value and not es_url_publica(value, request.get_host() if request else None):
+            raise serializers.ValidationError("La URL de la fotografía no está permitida.")
         return value
 
     def validate(self, attrs):

@@ -2,17 +2,21 @@
 Vistas de Obras, Presupuestos y Terreno. Incluye la Máquina de Estados de FYAG.
 """
 
+import logging
 import os
 import uuid
+
+import cloudinary.uploader
+from django.conf import settings
 from django.core.files.storage import default_storage
-from rest_framework.parsers import FormParser, MultiPartParser
+from core.security import SafeFormParser, SafeMultiPartParser
 
 from django.db import IntegrityError, transaction
 from django.db.models import DecimalField, F, Q, Sum, Value
 from django.db.models.functions import Coalesce
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
@@ -84,6 +88,9 @@ from .services import (
 )
 
 
+MAX_INT = 2_147_483_647
+
+
 def _auditar(usuario, tabla, operacion, anterior=None, nuevo=None):
     LogAuditoria.objects.create(
         usuario=usuario, tabla_afectada=tabla, tipo_operacion=operacion,
@@ -96,6 +103,16 @@ def _snapshot_obra(obra: Obra) -> dict:
         'id_obra': obra.id, 'estado': obra.estado, 'id_tecnico': obra.id_tecnico_id,
         'id_presupuesto': obra.id_presupuesto_id, 'id_cliente': obra.id_cliente_id,
         'tipo_servicio': obra.tipo_servicio, 'costo_hora_tecnico': obra.costo_hora_tecnico,
+    }
+
+
+def _snapshot_presupuesto(p: Presupuesto) -> dict:
+    return {
+        'id_presupuesto': p.id, 'id_cliente': p.id_cliente_id, 'estado': p.estado,
+        'precio_venta_neto': p.precio_venta_neto, 'monto_total': p.monto_total,
+        'margen_objetivo_porcentaje': f'{p.margen_objetivo_porcentaje:.2f}',
+        'factor_imprevistos_porcentaje': f'{p.factor_imprevistos_porcentaje:.2f}',
+        'costo_hora_tecnico': p.costo_hora_tecnico,
     }
 
 
@@ -133,6 +150,13 @@ class ClienteMandanteLookupView(generics.ListAPIView):
     permission_classes = [IsAuthenticated]
     pagination_class = None
 
+    def get_serializer(self, *args, **kwargs):
+        serializer = super().get_serializer(*args, **kwargs)
+        # Los datos de contacto solo para quienes pueden gestionar cotizaciones.
+        if not CanAccessCotizacionesObra().has_permission(self.request, self):
+            getattr(serializer, 'child', serializer).fields.pop('contactos', None)
+        return serializer
+
     def get_queryset(self):
         usuario = self.request.user
         if not usuario.is_superuser and (not usuario.rol or usuario.rol.nombre_rol == Rol.TECNICO):
@@ -156,6 +180,11 @@ class PresupuestoListCreateAPIView(generics.ListCreateAPIView):
     queryset = Presupuesto.objects.prefetch_related('detalles').all().order_by('id')
     serializer_class = PresupuestoSerializer
     permission_classes = [CanAccessCotizacionesObra]
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        presupuesto = serializer.save()
+        _auditar(self.request.user, 'obras_presupuesto', LogAuditoria.OP_INSERT, nuevo=_snapshot_presupuesto(presupuesto))
 
 
 class PresupuestoDetailAPIView(generics.RetrieveUpdateAPIView):
@@ -196,20 +225,10 @@ class PresupuestoDetailAPIView(generics.RetrieveUpdateAPIView):
         if nuevo_estado == Presupuesto.ESTADO_APROBADO and estado_anterior != Presupuesto.ESTADO_APROBADO:
             raise ValidationError({"estado": "Para aprobar un presupuesto y generar su obra utilice POST /api/obras/presupuestos/<id>/aprobar/."})
 
-        presupuesto_actualizado = serializer.save()
-
-        if estado_anterior != nuevo_estado or precio_anterior != nuevo_precio:
-            LogAuditoria.objects.create(
-                usuario=self.request.user,
-                tabla_afectada='obras_presupuesto',
-                tipo_operacion=LogAuditoria.OP_UPDATE,
-                valor_anterior={'estado': estado_anterior, 'precio_venta_neto': precio_anterior},
-                valor_nuevo={
-                    'estado': presupuesto_actualizado.estado,
-                    'precio_venta_neto': presupuesto_actualizado.precio_venta_neto,
-                    'monto_total': presupuesto_actualizado.monto_total,
-                },
-            )
+        anterior = _snapshot_presupuesto(instancia_previa)
+        nuevo = _snapshot_presupuesto(serializer.save())
+        if nuevo != anterior:
+            _auditar(self.request.user, 'obras_presupuesto', LogAuditoria.OP_UPDATE, anterior=anterior, nuevo=nuevo)
 
 
 class DetallePresupuestoListCreateView(generics.ListCreateAPIView):
@@ -224,6 +243,14 @@ class DetallePresupuestoListCreateView(generics.ListCreateAPIView):
         presupuesto = get_object_or_404(Presupuesto.objects.select_for_update(), pk=self.kwargs['presupuesto_id'])
         if presupuesto.estado == Presupuesto.ESTADO_APROBADO:
             raise ValidationError({"estado": "No se pueden agregar ítems a un presupuesto ya aprobado."})
+
+        datos = serializer.validated_data
+        total = sum(calcular_subtotal_detalle(d) for d in presupuesto.detalles.all())
+        total += calcular_subtotal_detalle(DetallePresupuesto(
+            cantidad=datos['cantidad'], costo_unitario_estimado=datos.get('costo_unitario_estimado', 0),
+        ))
+        if total > MAX_INT:
+            raise ValidationError({"costo_unitario_estimado": "El costo total del presupuesto excede el máximo permitido."})
 
         detalle = serializer.save(presupuesto=presupuesto)
         recalcular_totales_presupuesto(presupuesto, persistir=True)
@@ -521,6 +548,12 @@ class HojaServicioListCreateAPIView(generics.ListCreateAPIView):
         _auditar(self.request.user, 'obras_hoja_servicio', LogAuditoria.OP_INSERT,
                  nuevo={'id_hoja': hoja.id, 'id_obra': hoja.id_obra_id, 'estado_firma': hoja.estado_firma})
 
+    def _respuesta_existente(self, existente):
+        usuario = self.request.user
+        if es_tecnico(usuario) and existente.id_obra.id_tecnico_id != usuario.pk:
+            raise PermissionDenied("Esa hoja de servicio pertenece a otro técnico.")
+        return Response(self.get_serializer(existente).data, status=status.HTTP_200_OK)
+
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -529,14 +562,13 @@ class HojaServicioListCreateAPIView(generics.ListCreateAPIView):
         if client_uuid:
             existente = HojaServicio.objects.filter(client_uuid=client_uuid).first()
             if existente:
-                return Response(self.get_serializer(existente).data, status=status.HTTP_200_OK)
+                return self._respuesta_existente(existente)
 
         try:
             self.perform_create(serializer)
         except IntegrityError:
             if client_uuid:
-                existente = HojaServicio.objects.get(client_uuid=client_uuid)
-                return Response(self.get_serializer(existente).data, status=status.HTTP_200_OK)
+                return self._respuesta_existente(HojaServicio.objects.get(client_uuid=client_uuid))
             raise
 
         headers = self.get_success_headers(serializer.data)
@@ -609,7 +641,7 @@ class ContactoClienteListCreateAPIView(generics.ListCreateAPIView):
         queryset = ContactoCliente.objects.all().order_by('id')
         id_cliente = self.request.query_params.get('id_cliente')
         if id_cliente is not None:
-            if not id_cliente.isdigit():
+            if not (id_cliente.isascii() and id_cliente.isdigit()):
                 raise ValidationError({"id_cliente": "El parámetro id_cliente debe ser un entero positivo."})
             queryset = queryset.filter(id_cliente=int(id_cliente))
         return queryset
@@ -713,7 +745,35 @@ class SolicitudServicioDetailUpdateView(generics.RetrieveUpdateAPIView):
         )
         return Response(self.get_serializer(actualizada).data, status=status.HTTP_200_OK)
 
-# Agregar junto a HojaServicioListCreateAPIView en obras/views.py:
+logger = logging.getLogger(__name__)
+
+
+class AlmacenamientoNoDisponible(APIException):
+    status_code = status.HTTP_502_BAD_GATEWAY
+    default_detail = "No fue posible almacenar el archivo. Intente nuevamente."
+    default_code = 'almacenamiento_no_disponible'
+
+
+def _guardar_archivo(request, archivo, carpeta_nube: str, carpeta_local: str) -> str:
+    """Guarda un archivo ya validado (Cloudinary o disco local) y devuelve su URL absoluta."""
+    nombre = uuid.uuid4().hex
+    archivo.seek(0)
+    if not settings.CLOUDINARY_ACTIVO:
+        _, ext = os.path.splitext(archivo.name.lower())
+        ruta_guardada = default_storage.save(f"{carpeta_local}/{nombre}{ext}", archivo)
+        return request.build_absolute_uri(default_storage.url(ruta_guardada))
+    try:
+        resultado = cloudinary.uploader.upload(
+            archivo, folder=carpeta_nube, public_id=nombre,
+            resource_type='auto', overwrite=False, timeout=20,
+        )
+        return resultado['secure_url']
+    except Exception as exc:
+        # El mensaje del SDK puede incluir credenciales: solo se registra el tipo.
+        logger.error("Fallo al subir a Cloudinary: %s", type(exc).__name__)
+        raise AlmacenamientoNoDisponible() from None
+
+
 class HojaServicioEvidenciaUploadView(generics.CreateAPIView):
     """
     Recibe una fotografía desde el portal móvil técnico (multipart/form-data)
@@ -722,22 +782,17 @@ class HojaServicioEvidenciaUploadView(generics.CreateAPIView):
     queryset = HojaServicio.objects.none()
     serializer_class = EvidenciaHojaServicioUploadSerializer
     permission_classes = [CanManageTerreno]
-    parser_classes = [MultiPartParser, FormParser]
+    parser_classes = [SafeMultiPartParser, SafeFormParser]
     http_method_names = ['post', 'options']
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        archivo = serializer.validated_data['foto']
-        _, ext = os.path.splitext(archivo.name.lower())
-        nombre_destino = f"hojas_servicio/{uuid.uuid4().hex}{ext}"
-
-        ruta_guardada = default_storage.save(nombre_destino, archivo)
-        url_relativa = default_storage.url(ruta_guardada)
-        url_absoluta = request.build_absolute_uri(url_relativa)
-
-        return Response({'url': url_absoluta}, status=status.HTTP_201_CREATED)
+        url = _guardar_archivo(
+            request, serializer.validated_data['foto'], 'omega/evidencias', 'hojas_servicio',
+        )
+        return Response({'url': url}, status=status.HTTP_201_CREATED)
 
 
 class GastoComprobanteUploadView(generics.CreateAPIView):
@@ -747,19 +802,15 @@ class GastoComprobanteUploadView(generics.CreateAPIView):
     """
     queryset = GastoObra.objects.none()
     serializer_class = ComprobanteGastoUploadSerializer
-    permission_classes = [IsAuthenticated]
-    parser_classes = [MultiPartParser, FormParser]
+    permission_classes = [CanManageGastosObra]
+    parser_classes = [SafeMultiPartParser, SafeFormParser]
     http_method_names = ['post', 'options']
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        archivo = serializer.validated_data['archivo']
-        _, ext = os.path.splitext(archivo.name.lower())
-        nombre_destino = f"comprobantes_gastos/{uuid.uuid4().hex}{ext}"
-
-        ruta_guardada = default_storage.save(nombre_destino, archivo)
-        url_absoluta = request.build_absolute_uri(default_storage.url(ruta_guardada))
-
-        return Response({'url': url_absoluta}, status=status.HTTP_201_CREATED)
+        url = _guardar_archivo(
+            request, serializer.validated_data['archivo'], 'omega/comprobantes', 'comprobantes_gastos',
+        )
+        return Response({'url': url}, status=status.HTTP_201_CREATED)

@@ -222,7 +222,9 @@ class LogisticaFuncionalTests(LogisticaBaseMixin, APITestCase):
         }
         res = self.client.post(self.cardex_url, payload)
         self.assertEqual(res.status_code, status.HTTP_201_CREATED)
-        self.assertEqual(res.data['precio_unitario'], precio_real)
+        # El Técnico no recibe precios en la respuesta: se verifica lo persistido.
+        self.assertNotIn('precio_unitario', res.data)
+        self.assertEqual(Cardex.objects.get(pk=res.data['id']).precio_unitario, precio_real)
 
     def test_a06_stock_insuficiente(self):
         """A06:2025 - Egreso falla por stock insuficiente y no descuenta"""

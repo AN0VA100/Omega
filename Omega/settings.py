@@ -11,10 +11,12 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
 import os
+import sys
 import dj_database_url
 
 from pathlib import Path
 from datetime import timedelta
+from django.core.exceptions import ImproperlyConfigured
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -24,7 +26,12 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.environ.get('SECRET_KEY', 'clave-insegura-solo-local')
+SECRET_KEY = os.environ.get('SECRET_KEY')
+if not SECRET_KEY:
+    if os.environ.get('RENDER'):
+        # En producción una clave conocida permitiría firmar JWT falsos.
+        raise ImproperlyConfigured('SECRET_KEY es obligatoria en producción.')
+    SECRET_KEY = 'clave-insegura-solo-local'
 DEBUG = os.environ.get('DEBUG', 'False').lower() == 'true'
 
 
@@ -61,6 +68,7 @@ MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
     'corsheaders.middleware.CorsMiddleware',
+    'core.security.QueryStringSeguraMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -72,6 +80,17 @@ MIDDLEWARE = [
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
 
+# Almacenamiento persistente de evidencias y comprobantes (el disco de Render es efímero).
+# Sin CLOUDINARY_URL, o al ejecutar pruebas, las cargas quedan en MEDIA_ROOT.
+TESTING = sys.argv[1:2] == ['test']
+CLOUDINARY_URL = os.environ.get('CLOUDINARY_URL', '').strip()
+CLOUDINARY_ACTIVO = bool(CLOUDINARY_URL) and not TESTING
+if CLOUDINARY_ACTIVO:
+    # El SDK lee la variable sin recortar al importarse.
+    os.environ['CLOUDINARY_URL'] = CLOUDINARY_URL
+    import cloudinary
+    cloudinary.config(secure=True)
+
 STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
@@ -82,6 +101,11 @@ REST_FRAMEWORK = {
     ),
     'DEFAULT_PERMISSION_CLASSES': (
         'rest_framework.permissions.IsAuthenticated',
+    ),
+    'DEFAULT_PARSER_CLASSES': (
+        'core.security.SafeJSONParser',
+        'core.security.SafeFormParser',
+        'core.security.SafeMultiPartParser',
     ),
 }
 

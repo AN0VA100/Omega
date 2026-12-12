@@ -23,6 +23,13 @@ class IsAdminOAdministracion(BasePermission):
     def has_permission(self, request: Request, view: View) -> bool:
         return _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION])
 
+    def has_object_permission(self, request: Request, view: View, obj) -> bool:
+        # Administración no puede tocar cuentas de Administrador General (evita toma de cuenta).
+        if request.method in SAFE_METHODS:
+            return True
+        es_privilegiada = obj.is_superuser or bool(obj.rol and obj.rol.nombre_rol == Rol.ADMIN_GENERAL)
+        return not es_privilegiada or _tiene_rol(request, [Rol.ADMIN_GENERAL])
+
 class CanReadArticulosOrWriteBodega(BasePermission):
     """
     GET: Todos los perfiles pueden consultar el catálogo (necesario para cotizar o despachar).

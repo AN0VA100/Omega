@@ -3,6 +3,7 @@ Serializadores explícitos para el módulo de Compras.
 """
 import re
 from decimal import Decimal
+from django.utils import timezone
 from rest_framework import serializers
 from .models import Proveedor, ContactoProveedor, DocumentoCompra, DetalleCompra, PagoCompra
 from .services import calcular_costo_neto_cascada, obtener_resumen_cuenta_documento
@@ -42,6 +43,22 @@ class DetalleCompraSerializer(serializers.ModelSerializer):
         model = DetalleCompra
         fields = ['id', 'id_articulo', 'cantidad', 'costo_base', 'descuento_1', 'descuento_2', 'descuento_3', 'costo_neto_final']
         read_only_fields = ['id', 'costo_neto_final']
+
+    def validate_cantidad(self, value: Decimal) -> Decimal:
+        if value <= 0:
+            raise serializers.ValidationError("La cantidad debe ser mayor a 0.")
+        return value
+
+    def validate_costo_base(self, value: int) -> int:
+        if value < 0:
+            raise serializers.ValidationError("El costo no puede ser negativo.")
+        return value
+
+    def validate(self, attrs):
+        for campo in ('descuento_1', 'descuento_2', 'descuento_3'):
+            if not Decimal('0') <= attrs.get(campo, Decimal('0')) <= Decimal('1'):
+                raise serializers.ValidationError({campo: "El descuento debe estar entre 0 y 1 (0% a 100%)."})
+        return attrs
 
 
 class PagoCompraSerializer(serializers.ModelSerializer):
@@ -98,9 +115,9 @@ class AnularPagoCompraSerializer(serializers.Serializer):
 class DocumentoCompraSerializer(serializers.ModelSerializer):
     detalles = DetalleCompraSerializer(many=True)
     pagos = PagoCompraSerializer(many=True, read_only=True)
-    total_pagado = serializers.IntegerField(read_only=True)
-    saldo_pendiente = serializers.IntegerField(read_only=True)
-    esta_vencido = serializers.BooleanField(read_only=True)
+    total_pagado = serializers.SerializerMethodField()
+    saldo_pendiente = serializers.SerializerMethodField()
+    esta_vencido = serializers.SerializerMethodField()
 
     class Meta:
         model = DocumentoCompra
@@ -112,6 +129,32 @@ class DocumentoCompraSerializer(serializers.ModelSerializer):
             'detalles', 'pagos',
         ]
         read_only_fields = ['id', 'estado_pago', 'total_pagado', 'saldo_pendiente', 'esta_vencido']
+
+    def get_total_pagado(self, obj: DocumentoCompra) -> int:
+        # Usa los pagos precargados por la vista (sin consultas por fila).
+        return sum(p.monto for p in obj.pagos.all() if p.estado == PagoCompra.ESTADO_ACTIVO)
+
+    def get_saldo_pendiente(self, obj: DocumentoCompra) -> int:
+        return max(obj.total_final - self.get_total_pagado(obj), 0)
+
+    def get_esta_vencido(self, obj: DocumentoCompra) -> bool:
+        return bool(obj.fecha_vencimiento and obj.fecha_vencimiento < timezone.localdate()
+                    and self.get_saldo_pendiente(obj) > 0)
+
+    def validate_detalles(self, value):
+        if not value:
+            raise serializers.ValidationError("El documento debe incluir al menos un detalle.")
+        return value
+
+    def validate_descuentos_generales(self, value: int) -> int:
+        if value < 0:
+            raise serializers.ValidationError("El descuento no puede ser negativo.")
+        return value
+
+    def validate_descuento_pago_anticipado(self, value: int) -> int:
+        if value < 0:
+            raise serializers.ValidationError("El descuento no puede ser negativo.")
+        return value
 
     def create(self, validated_data):
         detalles_data = validated_data.pop('detalles')
@@ -133,8 +176,10 @@ class DocumentoCompraSerializer(serializers.ModelSerializer):
         descuento_pago = validated_data.get('descuento_pago_anticipado', 0)
 
         total_neto = max(0, subtotal - descuentos_generales - descuento_pago)
-        iva = int(round(total_neto * 0.19))
+        iva = int(round(Decimal(total_neto) * Decimal('0.19')))
         total_final = total_neto + iva
+        if max(subtotal, total_final) > 2_147_483_647:
+            raise serializers.ValidationError({"detalles": "El total del documento excede el máximo permitido."})
 
         validated_data['subtotal'] = subtotal
         validated_data['total_neto'] = total_neto

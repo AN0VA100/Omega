@@ -3,7 +3,18 @@ Serializadores explícitos para el módulo de Logística y Cardex.
 """
 from rest_framework import serializers
 
+from core.models import Rol
 from .models import Articulo, Cardex
+
+
+def _ocultar_costos(serializer, datos: dict, campos: tuple) -> dict:
+    """El perfil Técnico nunca recibe costos ni precios."""
+    request = serializer.context.get('request')
+    usuario = getattr(request, 'user', None)
+    if usuario and not usuario.is_superuser and getattr(usuario, 'rol', None) and usuario.rol.nombre_rol == Rol.TECNICO:
+        for campo in campos:
+            datos.pop(campo, None)
+    return datos
 
 
 class ArticuloLookupSerializer(serializers.ModelSerializer):
@@ -43,6 +54,9 @@ class ArticuloSerializer(serializers.ModelSerializer):
             'stock_comprometido',
             'ultimo_costo',
         ]
+
+    def to_representation(self, instance):
+        return _ocultar_costos(self, super().to_representation(instance), ('ultimo_costo', 'precio_lista_vigente'))
 
     def validate_precio_lista_vigente(self, value: int) -> int:
         if value < 0:
@@ -84,6 +98,9 @@ class CardexSerializer(serializers.ModelSerializer):
             'usuario_username',
             'fecha_movimiento',
         ]
+
+    def to_representation(self, instance):
+        return _ocultar_costos(self, super().to_representation(instance), ('precio_unitario',))
 
     def validate(self, data: dict) -> dict:
         tipo = data.get('tipo_movimiento')

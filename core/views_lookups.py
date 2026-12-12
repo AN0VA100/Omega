@@ -1,8 +1,8 @@
-from rest_framework import generics
+from rest_framework import generics, serializers
 from rest_framework.permissions import IsAuthenticated
 
 from core.models import Rol, Usuario
-from core.serializers import UsuarioSerializer
+from core.permissions import _tiene_rol
 
 from logistica.models import Articulo
 from logistica.serializers import ArticuloSerializer
@@ -11,9 +11,24 @@ from obras.models import ClienteMandante
 from obras.serializers import ClienteMandanteSerializer
 
 
+class TecnicoLookupSerializer(serializers.ModelSerializer):
+    """Datos mínimos para selectores; el RUT solo lo ven los roles que asignan técnicos."""
+
+    class Meta:
+        model = Usuario
+        fields = ['id_usuario', 'username', 'first_name', 'last_name', 'rut']
+
+    def to_representation(self, instance):
+        datos = super().to_representation(instance)
+        request = self.context.get('request')
+        if not request or not _tiene_rol(request, [Rol.ADMIN_GENERAL, Rol.ADMINISTRACION, Rol.SUPERVISOR]):
+            datos.pop('rut', None)
+        return datos
+
+
 class TecnicosLookupAPIView(generics.ListAPIView):
     """GET /api/core/lookups/tecnicos/"""
-    serializer_class = UsuarioSerializer
+    serializer_class = TecnicoLookupSerializer
     permission_classes = [IsAuthenticated]
     pagination_class = None
 

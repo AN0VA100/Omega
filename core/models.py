@@ -112,3 +112,11 @@ class LogAuditoria(models.Model):
 	def __str__(self) -> str:
 
 		return f"[{self.fecha_hora}] {self.tipo_operacion} en {self.tabla_afectada} por ID:{self.usuario_id}"
+
+	def save(self, *args, **kwargs):
+		if not self._state.adding:
+			raise ValueError('LogAuditoria es inmutable: no se puede modificar.')
+		super().save(*args, **kwargs)
+
+	def delete(self, *args, **kwargs):
+		raise ValueError('LogAuditoria es inmutable: no se puede eliminar.')

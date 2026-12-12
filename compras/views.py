@@ -1,6 +1,8 @@
 """
 Lógica transaccional para Compras e integración con Inventario.
 """
+from decimal import Decimal
+
 from django.db import transaction
 from django.db.models import Q, Sum
 from django.db.models.functions import Coalesce
@@ -23,6 +25,13 @@ from .serializers import (
 from .services import anular_pago_documento, obtener_resumen_cuenta_documento, registrar_pago_documento
 
 
+def _auditar(usuario, tabla, operacion, anterior=None, nuevo=None):
+    LogAuditoria.objects.create(
+        usuario=usuario, tabla_afectada=tabla, tipo_operacion=operacion,
+        valor_anterior=anterior, valor_nuevo=nuevo,
+    )
+
+
 class ContactoProveedorListCreateAPIView(generics.ListCreateAPIView):
     serializer_class = ContactoProveedorSerializer
     permission_classes = [CanAccessCompras]
@@ -31,10 +40,15 @@ class ContactoProveedorListCreateAPIView(generics.ListCreateAPIView):
         queryset = ContactoProveedor.objects.all().order_by('id')
         id_proveedor = self.request.query_params.get('id_proveedor')
         if id_proveedor is not None:
-            if not id_proveedor.isdigit():
+            if not (id_proveedor.isascii() and id_proveedor.isdigit()):
                 raise ValidationError({"id_proveedor": "El parámetro id_proveedor debe ser un entero positivo."})
             queryset = queryset.filter(id_proveedor=int(id_proveedor))
         return queryset
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        serializer.save()
+        _auditar(self.request.user, 'compras_contacto_proveedor', LogAuditoria.OP_INSERT, nuevo=dict(serializer.data))
 
 
 class ContactoProveedorDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
@@ -42,11 +56,30 @@ class ContactoProveedorDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
     serializer_class = ContactoProveedorSerializer
     permission_classes = [CanAccessCompras]
 
+    @transaction.atomic
+    def perform_update(self, serializer):
+        anterior = dict(self.get_serializer(serializer.instance).data)
+        serializer.save()
+        _auditar(self.request.user, 'compras_contacto_proveedor', LogAuditoria.OP_UPDATE,
+                 anterior=anterior, nuevo=dict(serializer.data))
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        anterior = dict(self.get_serializer(instance).data)
+        instance.delete()
+        _auditar(self.request.user, 'compras_contacto_proveedor', 'DELETE', anterior=anterior)
+
 
 class ProveedorListCreateAPIView(generics.ListCreateAPIView):
     queryset = Proveedor.objects.prefetch_related('contactos').all().order_by('id')
     serializer_class = ProveedorSerializer
     permission_classes = [CanAccessCompras]
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        proveedor = serializer.save()
+        _auditar(self.request.user, 'compras_proveedor', LogAuditoria.OP_INSERT,
+                 nuevo={'id_proveedor': proveedor.id, 'rut': proveedor.rut, 'razon_social': proveedor.razon_social})
 
 
 class DocumentoCompraListCreateAPIView(generics.ListCreateAPIView):
@@ -78,6 +111,8 @@ class DocumentoCompraListCreateAPIView(generics.ListCreateAPIView):
                 tipo_mov = Cardex.TIPO_DEVOLUCION
             else:
                 articulo.stock_disponible += detalle.cantidad
+                if articulo.stock_disponible > Decimal('99999999.99'):
+                    raise ValidationError({"cantidad": "El stock resultante excede el máximo permitido."})
                 tipo_mov = Cardex.TIPO_INGRESO
                 articulo.ultimo_costo = detalle.costo_neto_final
 

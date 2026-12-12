@@ -197,7 +197,7 @@ class ObrasFuncionalTests(ObrasBaseTestCase):
     def test_a10_firma_canvas_base64_extensa(self):
         """A10:2025 - Almacenamiento de string Base64 >10.000 chars en TextField."""
         self.client.force_authenticate(user=self.tecnico1)
-        firma_gigante = "data:image/png;base64," + ("A" * 15000)
+        firma_gigante = "data:image/png;base64,iVBORw0KGgo" + ("A" * 14997)
 
         payload = {'id_obra': self.obra_tec1.id, 'firma_canvas_base64': firma_gigante, 'estado_firma': True}
 

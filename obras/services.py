@@ -182,6 +182,8 @@ def calcular_sugerencia_precio_presupuesto(presupuesto_id: int, margen_objetivo:
     if aplicar:
         if presupuesto.estado == Presupuesto.ESTADO_APROBADO:
             raise ValidationError({"estado": "No se puede modificar el precio de un presupuesto ya aprobado."})
+        if analisis['sugerencia']['precio_neto_sugerido'] > 1_800_000_000:
+            raise ValidationError({"precio_venta_neto": "El precio sugerido excede el máximo permitido."})
         presupuesto.precio_venta_neto = analisis['sugerencia']['precio_neto_sugerido']
         recalcular_totales_presupuesto(presupuesto, persistir=False)
         presupuesto.save(update_fields=['margen_objetivo_porcentaje', 'factor_imprevistos_porcentaje', 'costo_teorico_total', 'precio_venta_neto', 'iva_estimado', 'monto_total'])

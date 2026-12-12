@@ -147,3 +147,6 @@ Para reiniciar el entorno de desarrollo/staging respetando triggers de inmutabil
 
 ---
 **Desarrollado para:** Operaciones de Alta Exigencia en la Agroindustria Chilena.
+## Pruebas
+
+Instrucciones, matriz OWASP y fichas de cada test: [TESTING_README.md](../TESTING_README.md).

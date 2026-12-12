@@ -49,10 +49,18 @@ class UsuarioDetailAPIView(generics.RetrieveUpdateAPIView):
 
 	def perform_update(self, serializer):
 		instancia_previa = self.get_object()
-		snapshot_anterior = {
-			'rol': instancia_previa.rol.nombre_rol if instancia_previa.rol else None,
-			'estado_activo': instancia_previa.estado_activo,
-		}
+		def snapshot(usuario):
+			return {
+				'id_usuario': usuario.id_usuario,
+				'username': usuario.username,
+				'rut': usuario.rut,
+				'first_name': usuario.first_name,
+				'last_name': usuario.last_name,
+				'email': usuario.email,
+				'rol': usuario.rol.nombre_rol if usuario.rol else None,
+				'estado_activo': usuario.estado_activo,
+			}
+		snapshot_anterior = snapshot(instancia_previa)
 		usuario_actualizado = serializer.save()
 		LogAuditoria.objects.create(
 			usuario=self.request.user,
@@ -60,7 +68,7 @@ class UsuarioDetailAPIView(generics.RetrieveUpdateAPIView):
 			tipo_operacion=LogAuditoria.OP_UPDATE,
 			valor_anterior=snapshot_anterior,
 			valor_nuevo={
-				'rol': usuario_actualizado.rol.nombre_rol if usuario_actualizado.rol else None,
-				'estado_activo': usuario_actualizado.estado_activo,
+				**snapshot(usuario_actualizado),
+				'password_actualizada': 'password' in serializer.validated_data,
 			}
 		)

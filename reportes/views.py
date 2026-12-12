@@ -6,9 +6,8 @@ Optimizadas mediante Aggregates, Annotates y Subqueries nativas.
 import base64
 from io import BytesIO
 from django.http import HttpResponse, Http404
-from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
 
 import openpyxl
 from openpyxl.styles import Font, PatternFill
@@ -21,8 +20,9 @@ from reportlab.lib.utils import ImageReader
 
 from datetime import datetime
 from django.utils import timezone
+from django.utils.dateparse import parse_date
 from django.db.models import (
-    Count, Sum, F, Q, ExpressionWrapper, IntegerField, OuterRef, Subquery
+    Count, Sum, F, Q, ExpressionWrapper, DecimalField, IntegerField, OuterRef, Subquery
 )
 from django.db.models.functions import Coalesce
 
@@ -37,15 +37,37 @@ from logistica.models import Articulo, Cardex
 from compras.models import DocumentoCompra
 from core.models import LogAuditoria, Rol
 
-class ExportarCardexExcelAPIView(APIView):
+def _fecha_filtro(params, nombre):
+    valor = params.get(nombre)
+    if not valor:
+        return None
+    try:
+        fecha = parse_date(valor)
+    except ValueError:
+        fecha = None
+    if fecha is None:
+        raise ValidationError({nombre: "Use el formato AAAA-MM-DD."})
+    return fecha
+
+
+def _celda(valor):
+    """Evita que Excel interprete texto ingresado por usuarios como fórmula."""
+    if isinstance(valor, str) and valor.startswith(('=', '+', '-', '@', '\t', '\r')):
+        return "'" + valor
+    return valor
+
+
+class ExportarCardexExcelAPIView(generics.GenericAPIView):
     """Genera Excel en memoria del historial Cardex."""
     permission_classes = [CanViewDashboard]
 
     def get(self, request, *args, **kwargs):
         # Filtros opcionales
-        fecha_inicio = request.query_params.get('fecha_inicio')
-        fecha_fin = request.query_params.get('fecha_fin')
+        fecha_inicio = _fecha_filtro(request.query_params, 'fecha_inicio')
+        fecha_fin = _fecha_filtro(request.query_params, 'fecha_fin')
         id_articulo = request.query_params.get('id_articulo')
+        if id_articulo and not (id_articulo.isascii() and id_articulo.isdigit()):
+            raise ValidationError({"id_articulo": "Debe ser un entero positivo."})
 
         queryset = Cardex.objects.select_related('id_articulo', 'id_usuario').all().order_by('-fecha_movimiento')
         if fecha_inicio:
@@ -77,7 +99,7 @@ class ExportarCardexExcelAPIView(APIView):
 
         # Poblar datos respetando tipos (Cantidades en Decimal, Precios en Int)
         for mov in queryset:
-            ws.append([
+            ws.append([_celda(v) for v in (
                 mov.id,
                 mov.fecha_movimiento.strftime('%Y-%m-%d %H:%M'),
                 mov.id_articulo.codigo_interno,
@@ -87,7 +109,7 @@ class ExportarCardexExcelAPIView(APIView):
                 mov.precio_unitario,
                 mov.id_usuario.username,
                 mov.id_obra_id or "N/A"
-            ])
+            )])
 
         # Auditoría de exportación financiera
         LogAuditoria.objects.create(
@@ -114,7 +136,7 @@ class ExportarCardexExcelAPIView(APIView):
         return response
 
 
-class ExportarHojaServicioPDFAPIView(APIView):
+class ExportarHojaServicioPDFAPIView(generics.GenericAPIView):
     """Genera PDF en memoria con decodificación de firma Base64."""
     permission_classes = [IsAuthenticated] 
 
@@ -228,7 +250,7 @@ class ExportarHojaServicioPDFAPIView(APIView):
         return response
 
 
-class DashboardKPIsAPIView(APIView):
+class DashboardKPIsAPIView(generics.GenericAPIView):
     """
     Retorna los KPIs principales del mes en una sola respuesta JSON.
     """
@@ -300,24 +322,32 @@ class RentabilidadObrasListAPIView(generics.ListAPIView):
             )
         ).values('total')
 
-        # Subquery: Materiales Devueltos (Reversas apuntando al egreso original de la obra)
-        reversas_sq = Cardex.objects.filter(
-            id_movimiento_original__id_obra=OuterRef('pk'),
-            tipo_movimiento=Cardex.TIPO_REVERSA
-        ).values('id_movimiento_original__id_obra').annotate(
-            total=Sum(
-                ExpressionWrapper(F('cantidad') * F('precio_unitario'), output_field=IntegerField())
+        # Materiales repuestos: devoluciones y reversas (misma regla que el panel de rentabilidad).
+        def total_materiales(campo_obra, **filtros):
+            sq = Cardex.objects.filter(**{campo_obra: OuterRef('pk')}, **filtros).values(campo_obra).annotate(
+                total=Sum(ExpressionWrapper(F('cantidad') * F('precio_unitario'), output_field=IntegerField()))
+            ).values('total')
+            return Coalesce(Subquery(sq, output_field=IntegerField()), 0)
+
+        def reversas(tipo_original):
+            return total_materiales(
+                'id_movimiento_original__id_obra', tipo_movimiento=Cardex.TIPO_REVERSA,
+                id_movimiento_original__tipo_movimiento=tipo_original,
             )
-        ).values('total')
 
         # Inyectar subqueries y calcular margen en tiempo real
         queryset = Obra.objects.annotate(
             monto_presupuesto=Coalesce(F('id_presupuesto__monto_total'), 0),
             costo_horas=Coalesce(Subquery(horas_sq, output_field=IntegerField()), 0),
             costo_egresos=Coalesce(Subquery(egresos_sq, output_field=IntegerField()), 0),
-            costo_reversas=Coalesce(Subquery(reversas_sq, output_field=IntegerField()), 0),
+            devoluciones=total_materiales('id_obra', tipo_movimiento=Cardex.TIPO_DEVOLUCION),
+            reversas_egreso=reversas(Cardex.TIPO_EGRESO),
+            reversas_devolucion=reversas(Cardex.TIPO_DEVOLUCION),
         ).annotate(
-            costo_materiales=ExpressionWrapper(F('costo_egresos') - F('costo_reversas'), output_field=IntegerField())
+            costo_materiales=ExpressionWrapper(
+                F('costo_egresos') - F('devoluciones') - F('reversas_egreso') + F('reversas_devolucion'),
+                output_field=IntegerField(),
+            )
         ).annotate(
             margen_neto=ExpressionWrapper(
                 F('monto_presupuesto') - F('costo_materiales') - F('costo_horas'),
@@ -342,6 +372,6 @@ class AlertasStockListAPIView(generics.ListAPIView):
         ).annotate(
             deficit=ExpressionWrapper(
                 F('stock_minimo') - F('stock_disponible'), 
-                output_field=IntegerField() # Definido como Integer para el ordenamiento
+                output_field=DecimalField(max_digits=10, decimal_places=2)
             )
         ).order_by('-deficit')

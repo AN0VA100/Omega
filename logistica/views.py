@@ -206,6 +206,13 @@ class CardexListCreateAPIView(generics.ListCreateAPIView):
             }
         )
 
+    def _respuesta_existente(self, existente):
+        usuario = self.request.user
+        if (not usuario.is_superuser and usuario.rol and usuario.rol.nombre_rol == Rol.TECNICO
+                and existente.id_usuario_id != usuario.pk):
+            raise PermissionDenied("Ese movimiento pertenece a otro usuario.")
+        return Response(self.get_serializer(existente).data, status=status.HTTP_200_OK)
+
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -216,8 +223,7 @@ class CardexListCreateAPIView(generics.ListCreateAPIView):
                 'id_articulo', 'id_usuario', 'id_obra'
             ).filter(client_uuid=client_uuid).first()
             if existente:
-                output = self.get_serializer(existente)
-                return Response(output.data, status=status.HTTP_200_OK)
+                return self._respuesta_existente(existente)
 
         try:
             self.perform_create(serializer)
@@ -225,7 +231,7 @@ class CardexListCreateAPIView(generics.ListCreateAPIView):
             # Respaldo ante dos reintentos simultáneos en el mismo milisegundo
             if client_uuid:
                 existente = Cardex.objects.get(client_uuid=client_uuid)
-                return Response(self.get_serializer(existente).data, status=status.HTTP_200_OK)
+                return self._respuesta_existente(existente)
             raise
 
         headers = self.get_success_headers(serializer.data)
